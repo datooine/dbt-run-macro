@@ -1,0 +1,153 @@
+"""Run the shipped examples against a real, pinned dbt Hub package.
+
+This separate discovery directory requires network access only to warm the
+dependency snapshot. Every example then runs with the offline test guard.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT / "tests"))
+
+from support import offline_environment  # noqa: E402
+
+PACKAGE = "dbt-labs/dbt_utils@1.4.1"
+SHELL = shutil.which("sh")
+
+
+def normalized_sql(sql):
+    # Each invocation deliberately creates private CTE names.
+    sql = re.sub(r"__dbt_run_macro_[a-f0-9]+_", "__dbt_run_macro_ID_", sql)
+    return " ".join(sql.split())
+
+
+class ExampleSmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if sys.platform == "linux" and SHELL is None:
+            raise RuntimeError("The Linux smoke job requires POSIX sh to run both CLI examples")
+        temporary = tempfile.TemporaryDirectory(prefix="dbt-real-package-examples-")
+        cls.addClassCleanup(temporary.cleanup)
+        cls.root = Path(temporary.name).resolve()
+        cls.cwd = cls.root / "outside-checkout"
+        cls.cwd.mkdir()
+        if cls.cwd.is_relative_to(PROJECT_ROOT):
+            raise RuntimeError("The smoke examples must execute from outside the checkout")
+        cls.environment = {**os.environ, **offline_environment(cls.root)}
+        cls.environment["PATH"] = os.pathsep.join(
+            [str(Path(sys.executable).parent), os.environ.get("PATH", "")]
+        )
+        cls.results = {}
+
+        # Fetch the actual Hub package before the network guard is installed.
+        # A separate native cache keeps the blocked phase independent of dbt's
+        # own download cache; only our package snapshot is carried forward.
+        warm_environment = os.environ.copy()
+        warm_environment.pop("DBT_RUN_MACRO_TEST_OFFLINE", None)
+        warm_environment.pop("DBT_RUN_MACRO_TEST_ATTEMPTS", None)
+        warm_environment.update(
+            DBT_RUN_MACRO_CACHE_DIR=str(cls.root / "cache"),
+            XDG_CACHE_HOME=str(cls.root / "warm-native-cache"),
+        )
+        warm = subprocess.run(
+            [
+                sys.executable, "-m", "dbt_run_macro", "generate_surrogate_key",
+                PACKAGE, "bigquery", "--args",
+                '{"field_list":["customer_id","order_id"]}', "--dry-run",
+            ],
+            cwd=cls.cwd, env=warm_environment, capture_output=True,
+            encoding="utf-8", check=False, timeout=300,
+        )
+        if warm.returncode or warm.stdout or "models/__invoke.sql" not in warm.stderr:
+            raise RuntimeError(
+                f"Could not warm the real Hub dependency cache with --dry-run\n"
+                f"exit status: {warm.returncode}\nstdout:\n{warm.stdout}\nstderr:\n{warm.stderr}"
+            )
+        if not list((cls.root / "cache" / "index").glob("*.json")):
+            raise RuntimeError("The Hub dry run did not create a reusable dependency snapshot")
+        if (cls.root / "native-cache").exists():
+            raise RuntimeError("The example renderings must start with a fresh native dbt cache")
+
+    def tearDown(self):
+        attempts = self.root / "offline-attempts.txt"
+        self.assertFalse(attempts.exists(), attempts.read_text() if attempts.exists() else "")
+
+    def render(self, name, suffix):
+        key = (name, suffix)
+        if key not in self.results:
+            script = PROJECT_ROOT / "examples" / f"{name}.{suffix}"
+            command = [sys.executable if suffix == "py" else SHELL, str(script)]
+            self.results[key] = subprocess.run(
+                command, cwd=self.cwd, env=self.environment, capture_output=True,
+                encoding="utf-8", check=False, timeout=90,
+            )
+        result = self.results[key]
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.endswith("\n"), repr(result.stdout))
+        self.assertEqual(result.stdout, result.stdout.rstrip() + "\n")
+        self.assertRegex(result.stdout, r"(?i)^\s*with\b")
+        self.assertIn("Using cached dbt dependencies", result.stderr)
+        self.assertNotIn("Using cached dbt dependencies", result.stdout)
+        self.assertNotRegex(
+            result.stdout,
+            r"(?im)^\s*(?:dbt-run-macro:|Running with dbt|Encountered an error|\x1b)",
+        )
+        return result.stdout
+
+    def assert_surrogate_key(self, sql):
+        self.assertRegex(sql, r"(?i)to_hex\s*\(\s*md5\s*\(")
+        for field in ("customer_id", "order_id"):
+            self.assertRegex(sql, rf"(?i)cast\s*\(\s*{field}\s+as\s+string\s*\)")
+        self.assertIn("_dbt_utils_surrogate_key_null_", sql)
+        self.assertIn("'-'", sql)
+        compact = normalized_sql(sql)
+        self.assertIn(
+            "SELECT 1 AS customer_id, 101 AS order_id "
+            "UNION ALL SELECT 1, 102 UNION ALL SELECT 2, 201",
+            compact,
+        )
+        self.assertRegex(compact, r"(?i)as surrogate_key\s+from orders\s*$")
+        self.assertNotIn("{{", sql)
+
+    def assert_deduplicate(self, sql):
+        compact = normalized_sql(sql)
+        self.assertIn(
+            "SELECT 1 AS customer_id, 10 AS updated_at "
+            "UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30",
+            compact,
+        )
+        self.assertRegex(sql, r"(?i)array_agg\s*\(")
+        self.assertRegex(compact, r"(?i)order by updated_at DESC\s+limit 1")
+        self.assertRegex(compact, r"(?i)\[\s*offset\s*\(\s*0\s*\)\s*\]")
+        self.assertRegex(compact, r"(?i)group by customer_id\b")
+        self.assertRegex(compact, r"(?i)^WITH __dbt_run_macro_ID_input_0 AS\s*\(")
+        self.assertRegex(compact, r"(?i)from __dbt_run_macro_ID_input_0\b")
+        self.assertRegex(compact, r"(?i)__dbt_run_macro_ID_result AS\s*\(")
+        self.assertRegex(compact, r"(?i)SELECT \* FROM __dbt_run_macro_ID_result\s*$")
+        self.assertNotIn("$cte", sql)
+        self.assertNotIn("{{", sql)
+
+    def test_python_surrogate_key(self):
+        self.assert_surrogate_key(self.render("generate_surrogate_key", "py"))
+
+    def test_python_deduplicate(self):
+        self.assert_deduplicate(self.render("deduplicate", "py"))
+
+    @unittest.skipUnless(SHELL, "POSIX sh is unavailable")
+    def test_shell_surrogate_key_matches_python(self):
+        sql = self.render("generate_surrogate_key", "sh")
+        self.assert_surrogate_key(sql)
+        self.assertEqual(normalized_sql(sql), normalized_sql(self.render("generate_surrogate_key", "py")))
+
+    @unittest.skipUnless(SHELL, "POSIX sh is unavailable")
+    def test_shell_deduplicate_matches_python(self):
+        sql = self.render("deduplicate", "sh")
+        self.assert_deduplicate(sql)
+        self.assertEqual(normalized_sql(sql), normalized_sql(self.render("deduplicate", "py")))

@@ -1,0 +1,10 @@
+WITH orders AS (
+    SELECT 1 AS customer_id, 101 AS order_id
+    UNION ALL SELECT 1, 102
+    UNION ALL SELECT 2, 201
+)
+SELECT
+    customer_id,
+    order_id,
+    {{ macro() }} AS surrogate_key
+FROM orders

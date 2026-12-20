@@ -94,6 +94,22 @@ arguments become an empty named-argument object, allowing macro defaults.
 Invalid inputs raise `ValueError`; dependency and compilation failures raise
 `RuntimeError`. Diagnostics are written to stderr, including from Python.
 
+## Runnable demos
+
+The [examples](examples/README.md) use the real public package
+`dbt-labs/dbt_utils@1.4.1` with BigQuery and inline input data. Each has a Python
+API script and a shell script that invokes the CLI:
+
+| Demo | Python | CLI | SQL composition |
+| --- | --- | --- | --- |
+| Generate surrogate keys | [Python script](examples/generate_surrogate_key.py) | [Shell script](examples/generate_surrogate_key.sh) | Expression macro in a [custom template](examples/generate_surrogate_key.sql) |
+| Deduplicate customer updates | [Python script](examples/deduplicate.py) | [Shell script](examples/deduplicate.sh) | Complete-query macro with a `$cte` input and automatic CTE wrapping |
+
+Both demos print compiled SQL without executing it or requiring warehouse
+credentials. Initial package downloads may need network access. See the
+[example instructions](examples/README.md) for runnable commands, SQL redirection,
+and the separate real-package smoke tests.
+
 ## Package sources
 
 Dependency resolution and installation use `dbt deps`, including transitive
@@ -327,8 +343,8 @@ Each call starts a fresh worker. A warm dependency cache does not guarantee that
 an individual invocation is faster; these observations are not a performance
 threshold.
 
-The source distribution includes the fixture, tests, scripts, and Agent Skills
-documentation. The wheel contains the Python library and command.
+The source distribution includes the examples, fixture, tests, scripts, and
+Agent Skills documentation. The wheel contains the Python library and command.
 
 ## Publishing releases
 
