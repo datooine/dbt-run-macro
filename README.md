@@ -1,7 +1,18 @@
 # dbt-run-macro
 
-Render SQL-generating dbt package macros from Python or the command line, without
-maintaining a dbt project or configuring warehouse credentials.
+**Put dbt's macro ecosystem to work in your application.**
+
+dbt packages are full of useful SQL logic, from surrogate keys to reusable
+expressions. Reusing a single macro usually means creating and configuring a
+dbt project first.
+
+`dbt-run-macro` puts SQL-generating package macros one Python call or CLI command
+away. Choose a package, pass arguments, and get SQL back, without maintaining a
+dbt project or configuring warehouse credentials.
+
+It's a building block for embedding dbt into SaaS products: reuse dbt's macro
+ecosystem in your APIs, application features, and data workflows, while your
+application controls when and where the SQL runs.
 
 ```sh
 python -m pip install dbt-run-macro
