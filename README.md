@@ -18,56 +18,126 @@ application controls when and where the SQL runs.
 python -m pip install dbt-run-macro
 ```
 
-## Two use cases, backed by smoke tests
+## How it works
 
-Start with the runnable [examples](examples/README.md). The
-[smoke tests](tests/smoke/test_examples.py) exercise these exact Python and CLI
-scripts against the public package `dbt-labs/dbt_utils@1.4.1` with BigQuery.
-Both demos use inline data, print compiled SQL to stdout, and send diagnostics
-to stderr. They do not execute SQL or require warehouse credentials. Initial
-package downloads may need network access.
+Choose a macro, its package, and an adapter; pass the macro's named arguments;
+get back rendered SQL. In Python, `args` is a dictionary. On the command line,
+`--args` is the same mapping encoded as JSON.
 
-The commands below assume a repository checkout. From its root, run
-`uv sync --locked` once, then try either invocation form.
+These two examples use `dbt-labs/dbt_utils@1.4.1` with BigQuery and inline data.
+They illustrate how to compose a macro that returns an expression and one that
+returns a complete query.
 
-### Generate surrogate keys: an expression in a custom template
+### 1. Generate surrogate keys: place an expression in a SELECT
 
-`dbt_utils.generate_surrogate_key` creates a key from `customer_id` and `order_id`.
-It returns a SQL expression, so the [demo template](examples/generate_surrogate_key.sql)
-places `{{ macro() }}` inside a complete `SELECT` with inline orders.
+`generate_surrogate_key` accepts a `field_list` of SQL column expressions and
+returns a hash expression. To make that expression part of a complete query,
+provide a template that supplies the input rows, output columns, and alias.
+`{{ macro() }}` marks where to invoke the selected macro with your arguments.
 
-Run the [Python API demo](examples/generate_surrogate_key.py) or the
-[CLI script](examples/generate_surrogate_key.sh):
+Save this template as `generate_surrogate_key.sql`:
 
-```sh
-uv run --locked python examples/generate_surrogate_key.py > surrogate_keys.sql
-uv run --locked sh examples/generate_surrogate_key.sh > surrogate_keys_cli.sql
+```sql
+WITH orders AS (
+    SELECT 1 AS customer_id, 101 AS order_id
+    UNION ALL SELECT 1, 102
+    UNION ALL SELECT 2, 201
+)
+SELECT
+    customer_id,
+    order_id,
+    {{ macro() }} AS surrogate_key
+FROM orders
 ```
 
-### Deduplicate customer updates: a complete query with CTE input
+**Python SDK**
 
-`dbt_utils.deduplicate` generates a complete query that keeps the latest update
-for each customer. A `$cte` argument supplies the inline rows; `dbt-run-macro`
-creates the input CTE and wraps the result automatically. No custom template
-is needed.
+```python
+from pathlib import Path
+from dbt_run_macro import invoke
 
-Run the [Python API demo](examples/deduplicate.py) or the
-[CLI script](examples/deduplicate.sh):
-
-```sh
-uv run --locked python examples/deduplicate.py > deduplicated.sql
-uv run --locked sh examples/deduplicate.sh > deduplicated_cli.sql
+sql = invoke(
+    "generate_surrogate_key",
+    "dbt-labs/dbt_utils@1.4.1",
+    "bigquery",
+    args={"field_list": ["customer_id", "order_id"]},
+    template=Path("generate_surrogate_key.sql").read_text(encoding="utf-8"),
+)
+print(sql, end="")
 ```
 
-The smoke tests run all four scripts from outside the checkout, check their
-generated SQL, and compare the Python and CLI outputs. Run them with:
+The first three arguments select the macro, the dbt Hub package and version,
+and the adapter. `field_list` is a named argument to the macro itself. Python's
+`template` parameter takes the template's **source text**, which this example
+reads from the file.
+
+**CLI / shell script**
 
 ```sh
-uv run --locked python -m unittest discover -s tests/smoke -v
+dbt-run-macro generate_surrogate_key dbt-labs/dbt_utils@1.4.1 bigquery \
+  --args '{"field_list":["customer_id","order_id"]}' \
+  --template generate_surrogate_key.sql > surrogate_keys.sql
 ```
 
-The tests warm the package cache online, then render with native networking
-blocked on Linux. They run in a separate CI job from the offline fixture suite.
+The CLI passes the same named arguments through `--args`. Its `--template`
+option takes a **file path**. The resulting SQL contains the enclosing `SELECT`
+with the macro's expression in the `surrogate_key` column.
+
+### 2. Deduplicate customer updates: pass a query as CTE input
+
+`deduplicate` returns a complete query. Give it rows through a `$cte` descriptor
+and specify how to group and order them. Here, the generated query keeps the
+latest update for each customer.
+
+**Python SDK**
+
+```python
+from dbt_run_macro import invoke
+
+input_sql = (
+    "SELECT 1 AS customer_id, 10 AS updated_at "
+    "UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30"
+)
+
+sql = invoke(
+    "deduplicate",
+    "dbt-labs/dbt_utils@1.4.1",
+    "bigquery",
+    args={
+        "relation": {"$cte": input_sql},
+        "partition_by": "customer_id",
+        "order_by": "updated_at DESC",
+    },
+)
+print(sql, end="")
+```
+
+`relation`, `partition_by`, and `order_by` are the macro's named arguments.
+`{"$cte": input_sql}` tells `dbt-run-macro` to create an input CTE and pass its
+generated identifier string as `relation`. The partition and order expressions
+are passed through to the macro as strings.
+
+Because this macro already returns a complete `SELECT`, no template is needed.
+The tool adds the input CTE and wraps the macro's result in a final query
+automatically.
+
+**CLI / shell script**
+
+```sh
+dbt-run-macro deduplicate dbt-labs/dbt_utils@1.4.1 bigquery \
+  --args '{
+    "relation": {
+      "$cte": "SELECT 1 AS customer_id, 10 AS updated_at UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30"
+    },
+    "partition_by": "customer_id",
+    "order_by": "updated_at DESC"
+  }' > deduplicated.sql
+```
+
+Single quotes around the JSON keep the shell from expanding `$cte`.
+Both examples render SQL without executing it or requiring warehouse
+credentials; resolving the package for the first time may require network access.
+Runnable Python and shell versions are in [examples](examples/README.md).
 
 ## Requirements
 
@@ -92,20 +162,6 @@ dbt-run-macro <macro> <package> <adapter> [--args JSON] [--template PATH]
            [--dry-run] [--no-cache] [--keep-project]
 ```
 
-For example, use dbt-utils' SQL expression macro with a surrounding statement:
-
-```sql
--- surrogate.sql
-SELECT {{ macro() }} AS surrogate_key
-FROM raw.orders
-```
-
-```sh
-dbt-run-macro generate_surrogate_key dbt-labs/dbt_utils@1.4.1 bigquery \
-  --args '{"field_list":["customer_id","order_id"]}' \
-  --template surrogate.sql > orders.sql
-```
-
 Successful stdout contains only compiled SQL and a trailing newline. dbt logs,
 macro `log()`/`print()` output, errors, and retained project paths go to stderr.
 Failures never emit partial SQL. Exit codes are `0` for success, `1` for dependency
@@ -116,18 +172,6 @@ There is no execution command, `run-operation`, output-file option, or positiona
 macro argument support. Redirect SQL with your shell.
 
 ## Use Python
-
-```python
-from dbt_run_macro import invoke
-
-sql = invoke(
-    "generate_surrogate_key",
-    "dbt-labs/dbt_utils@1.4.1",
-    "bigquery",
-    args={"field_list": ["customer_id", "order_id"]},
-    template="SELECT {{ macro() }} AS surrogate_key FROM raw.orders",
-)
-```
 
 The public function returns a plain `str`:
 
@@ -350,8 +394,10 @@ Run the [real-package demo smoke tests](tests/smoke/test_examples.py) separately
 uv run --locked python -m unittest discover -s tests/smoke -v
 ```
 
-These checks execute the Python and CLI examples with `dbt-utils` and may need
-network access to resolve dependencies before offline rendering. Default test
+These four checks execute the example files from outside the checkout, compare
+the Python and CLI SQL, and verify that diagnostics stay on stderr. They warm
+the pinned `dbt-utils` dependency cache online, then render with native networking
+blocked on Linux. CI runs them in a separate Ubuntu/Python 3.12 job. Default test
 discovery in `tests` runs only the local fixture suite.
 
 `uv.lock` is versioned. CI tests Python 3.11–3.13 on Linux and Python 3.12 on
