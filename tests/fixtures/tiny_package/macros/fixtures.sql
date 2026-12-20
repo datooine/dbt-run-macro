@@ -86,3 +86,14 @@ SELECT 1
 {% endmacro %}
 
 {% macro get_relation() %}SELECT 42 AS supplied_relation{% endmacro %}
+
+{% macro native_values(start=1, stop=4) %}
+{{ return(range(start, stop) | list) }}
+{% endmacro %}
+{% macro native_record(value) %}
+{{ return({'value': value, 'enabled': true}) }}
+{% endmacro %}
+
+{% macro caller_select(label) %}
+SELECT '{{ label }}' AS label, {{ caller() | trim }} AS value
+{% endmacro %}

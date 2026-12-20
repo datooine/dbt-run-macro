@@ -1,0 +1,5 @@
+{
+  "updates": {
+    "$cte": "SELECT 1 AS customer_id, 10 AS updated_at UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30"
+  }
+}

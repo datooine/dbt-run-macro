@@ -1,11 +1,8 @@
 #!/bin/sh
 set -eu
 
-exec dbt-run-macro deduplicate dbt-labs/dbt_utils@1.4.1 bigquery \
-  --args '{
-    "relation": {
-      "$cte": "SELECT 1 AS customer_id, 10 AS updated_at UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30"
-    },
-    "partition_by": "customer_id",
-    "order_by": "updated_at DESC"
-  }'
+script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+
+exec dbt-run-macro "$script_dir/deduplicate.sql" \
+  --adapter bigquery --macros "$script_dir/deduplicate.macros.json" \
+  --context "$script_dir/deduplicate.context.json"

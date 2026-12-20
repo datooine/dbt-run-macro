@@ -4,6 +4,7 @@ This separate discovery directory requires network access only to warm the
 dependency snapshot. Every example then runs with the offline test guard.
 """
 
+import json
 import os
 import re
 import shutil
@@ -18,8 +19,11 @@ sys.path.insert(0, str(PROJECT_ROOT / "tests"))
 
 from support import offline_environment  # noqa: E402
 
-PACKAGE = "dbt-labs/dbt_utils@1.4.1"
 SHELL = shutil.which("sh")
+GIT_SOURCE = {
+    "git": "https://github.com/dbt-labs/dbt-utils.git",
+    "revision": "49b932cb1f6fd0f7dfbf9048512db6415f570b20",
+}
 
 
 def normalized_sql(sql):
@@ -56,16 +60,19 @@ class ExampleSmokeTests(unittest.TestCase):
             DBT_RUN_MACRO_CACHE_DIR=str(cls.root / "cache"),
             XDG_CACHE_HOME=str(cls.root / "warm-native-cache"),
         )
+        cls.warm_environment = warm_environment
         warm = subprocess.run(
             [
-                sys.executable, "-m", "dbt_run_macro", "generate_surrogate_key",
-                PACKAGE, "bigquery", "--args",
-                '{"field_list":["customer_id","order_id"]}', "--dry-run",
+                sys.executable, "-m", "dbt_run_macro",
+                str(PROJECT_ROOT / "examples" / "generate_surrogate_key.sql"),
+                "--adapter", "bigquery", "--macros",
+                str(PROJECT_ROOT / "examples" / "generate_surrogate_key.macros.json"),
+                "--dry-run",
             ],
             cwd=cls.cwd, env=warm_environment, capture_output=True,
             encoding="utf-8", check=False, timeout=300,
         )
-        if warm.returncode or warm.stdout or "models/__invoke.sql" not in warm.stderr:
+        if warm.returncode or warm.stdout or "dbt_project.yml" not in warm.stderr:
             raise RuntimeError(
                 f"Could not warm the real Hub dependency cache with --dry-run\n"
                 f"exit status: {warm.returncode}\nstdout:\n{warm.stdout}\nstderr:\n{warm.stderr}"
@@ -129,16 +136,59 @@ class ExampleSmokeTests(unittest.TestCase):
         self.assertRegex(compact, r"(?i)group by customer_id\b")
         self.assertRegex(compact, r"(?i)^WITH __dbt_run_macro_ID_input_0 AS\s*\(")
         self.assertRegex(compact, r"(?i)from __dbt_run_macro_ID_input_0\b")
-        self.assertRegex(compact, r"(?i)__dbt_run_macro_ID_result AS\s*\(")
-        self.assertRegex(compact, r"(?i)SELECT \* FROM __dbt_run_macro_ID_result\s*$")
+        self.assertNotIn("__dbt_run_macro_ID_result", compact)
         self.assertNotIn("$cte", sql)
         self.assertNotIn("{{", sql)
+
+    def assert_combined(self, sql):
+        compact = normalized_sql(sql)
+        self.assertEqual(len(re.findall(r"(?i)to_hex\s*\(\s*md5\s*\(", sql)), 2)
+        self.assertEqual(len(re.findall(r"(?i)cast\s*\(\s*customer_id\s+as\s+string", sql)), 2)
+        self.assertEqual(len(re.findall(r"(?i)cast\s*\(\s*order_id\s+as\s+string", sql)), 1)
+        self.assertRegex(compact, r"(?i)\( revenue \) / nullif\( \( quantity \), 0\)")
+        self.assertRegex(compact, r"(?i)as unit_revenue FROM orders WHERE quantity >= 0\s*$")
+        self.assertIn("UNION ALL SELECT 1, 102, 20, 0", compact)
+        self.assertIn("UNION ALL SELECT 2, 201, 18, 2", compact)
+        self.assertNotIn("{{", sql)
+        self.assertNotIn("data.minimum_quantity", sql)
 
     def test_python_surrogate_key(self):
         self.assert_surrogate_key(self.render("generate_surrogate_key", "py"))
 
     def test_python_deduplicate(self):
         self.assert_deduplicate(self.render("deduplicate", "py"))
+
+    def test_python_combined(self):
+        self.assert_combined(self.render("combined", "py"))
+
+    def test_commit_pinned_public_git_source_without_hub_download(self):
+        bindings = self.root / "git.macros.json"
+        bindings.write_text(json.dumps([{
+            "name": "generate_surrogate_key", "alias": "surrogate_key", "package": GIT_SOURCE,
+        }]), encoding="utf-8")
+        command = [
+            sys.executable, "-m", "dbt_run_macro",
+            str(PROJECT_ROOT / "examples" / "generate_surrogate_key.sql"),
+            "--adapter", "bigquery", "--macros", str(bindings),
+        ]
+        warm = subprocess.run(
+            [*command, "--dry-run"], cwd=self.cwd, env=self.warm_environment,
+            capture_output=True, encoding="utf-8", check=False, timeout=300,
+        )
+        self.assertEqual(warm.returncode, 0, warm.stderr)
+        self.assertEqual(warm.stdout, "")
+        self.assertIn(GIT_SOURCE["revision"], warm.stderr)
+        self.assertIn(GIT_SOURCE["git"], warm.stderr)
+        environment = {**self.environment, "XDG_CACHE_HOME": str(self.root / "git-native-cache")}
+        result = subprocess.run(
+            command, cwd=self.cwd, env=environment, capture_output=True,
+            encoding="utf-8", check=False, timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Using cached dbt dependencies", result.stderr)
+        self.assertNotIn("Using cached dbt dependencies", result.stdout)
+        self.assertTrue(result.stdout.endswith("\n"))
+        self.assert_surrogate_key(result.stdout)
 
     @unittest.skipUnless(SHELL, "POSIX sh is unavailable")
     def test_shell_surrogate_key_matches_python(self):
@@ -151,3 +201,9 @@ class ExampleSmokeTests(unittest.TestCase):
         sql = self.render("deduplicate", "sh")
         self.assert_deduplicate(sql)
         self.assertEqual(normalized_sql(sql), normalized_sql(self.render("deduplicate", "py")))
+
+    @unittest.skipUnless(SHELL, "POSIX sh is unavailable")
+    def test_shell_combined_matches_python(self):
+        sql = self.render("combined", "sh")
+        self.assert_combined(sql)
+        self.assertEqual(normalized_sql(sql), normalized_sql(self.render("combined", "py")))

@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -26,7 +27,7 @@ def smoke_installed():
             "assert dbt_run_macro.__version__ == package.version; "
             "assert distribution('dbt').version in SpecifierSet('>=2.0.20,<2.1'); "
             "installed = {item.metadata['Name'].lower() for item in distributions()}; "
-            "assert installed.isdisjoint({'dbt-core', 'dbt-bigquery', 'dbt-adapters', "
+            "assert installed.isdisjoint({'dbt-core', 'dbt-oss', 'dbt-bigquery', 'dbt-adapters', "
             "'dbt-common'}), f'Legacy dbt distributions installed: {installed}'; "
             "assert 'bigquery' in package.metadata.get_all('Provides-Extra', []); "
             "requirements = [Requirement(item) for item in package.requires or ()]; "
@@ -46,18 +47,42 @@ def smoke_installed():
         console = Path(sys.executable).parent / (
             "dbt-run-macro.exe" if os.name == "nt" else "dbt-run-macro"
         )
+        template = Path(temporary) / "model.sql"
+        template.write_text(
+            "{% if data.enabled %}{{ answer() }}{% else %}SELECT 0{% endif %}\n",
+            encoding="utf-8",
+        )
+        bindings = [{"name": "no_args", "alias": "answer", "package": {"local": str(fixture)}}]
+        macros = Path(temporary) / "macros.json"
+        macros.write_text(json.dumps(bindings), encoding="utf-8")
+        context = Path(temporary) / "context.json"
+        context.write_text('{"enabled": true}', encoding="utf-8")
         result = subprocess.run(
-            [str(console), "no_args", json.dumps({"local": str(fixture)}), "bigquery"],
+            [
+                str(console), str(template), "--adapter", "bigquery",
+                "--macros", str(macros), "--context", str(context),
+            ],
             cwd=temporary, env=env, capture_output=True, text=True, check=False,
         )
         if result.returncode or result.stdout.strip() != "SELECT 42 AS answer":
             raise RuntimeError(f"Installed CLI smoke test failed:\n{result.stderr}\n{result.stdout}")
         subprocess.run([
-            sys.executable, "-c", "from dbt_run_macro import invoke; "
-            f"assert invoke('no_args', {json.dumps(json.dumps({'local': str(fixture)}))}, "
-            "'bigquery').strip() == 'SELECT 42 AS answer'",
+            sys.executable, "-c", "from dbt_run_macro import render; "
+            f"assert render({template.read_text(encoding='utf-8')!r}, {bindings!r}, "
+            "'bigquery', context={'enabled': True}).strip() == 'SELECT 42 AS answer'",
         ], cwd=temporary, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     print("Installed dbt v2 runtime, CLI, and Python API passed")
+
+
+def check_source_examples(artifact: Path):
+    expected = {"examples/README.md"}
+    for name in ("generate_surrogate_key", "deduplicate", "combined"):
+        expected.update(f"examples/{name}.{suffix}" for suffix in ("py", "sh", "sql", "macros.json"))
+    expected.update({"examples/deduplicate.context.json", "examples/combined.context.json"})
+    with tarfile.open(artifact, "r:gz") as archive:
+        paths = {member.name.split("/", 1)[-1] for member in archive.getmembers() if member.isfile()}
+    if missing := expected - paths:
+        raise RuntimeError(f"Source distribution omits runnable example files: {sorted(missing)}")
 
 
 def smoke_distributions(directory: Path, constraints: Path | None, environment_root: Path | None):
@@ -69,6 +94,8 @@ def smoke_distributions(directory: Path, constraints: Path | None, environment_r
     if environment_root is not None:
         environment_root.mkdir(parents=True, exist_ok=True)
     for artifact in artifacts:
+        if artifact.name.endswith(".tar.gz"):
+            check_source_examples(artifact)
         with tempfile.TemporaryDirectory(
             prefix="dbt-run-macro-package-", dir=environment_root,
         ) as temporary:

@@ -9,41 +9,40 @@ import tempfile
 from pathlib import Path
 
 from .adapters import runtime_versions
-from .dependencies import parse_package
 from .inputs import validate
 
 
-def invoke(
-    macro: str,
-    package: str,
+def render(
+    template: str,
+    macros: list[dict],
     adapter: str,
     *,
-    args: dict | None = None,
-    template: str | None = None,
+    context: dict | None = None,
 ) -> str:
-    """Render a SQL-generating dbt macro, returning its compiled SQL.
+    """Compile a SQL/Jinja model using a list of package macro bindings.
 
-    ``package`` accepts ``owner/package@version`` for dbt Hub or a JSON-encoded
-    standard dbt dependency entry. ``template`` is source text, not a file path.
+    ``template`` is source text, not a file path. Each binding declares ``name``,
+    ``package`` (a Hub reference or standard dbt dependency), and optional ``alias``.
+    ``context`` is available as ``data`` in the template. Relations and CTE inputs
+    are prepared from its singleton descriptors before compilation.
     Invalid inputs raise ValueError; dependency/compilation failures raise RuntimeError.
     dbt diagnostics are written to stderr. No warehouse credentials are required.
     """
-    return _invoke(macro, package, adapter, args=args, template=template)
+    return _render(template, macros, adapter, context=context)
 
 
-def _invoke(
-    macro, package, adapter, *, args=None, template=None,
+def _render(
+    template, macros, adapter, *, context=None,
     dry_run=False, no_cache=False, keep_project=False,
 ) -> str:
-    arguments = validate(macro, adapter, args, template)
-    dependency = parse_package(package)
+    bindings, data = validate(template, macros, adapter, context)
     versions = runtime_versions(adapter)
     workspace = Path(tempfile.mkdtemp(prefix="dbt-run-macro-"))
     try:
         request = workspace / ".dbt-run-macro-request.json"
         response = workspace / ".dbt-run-macro-response.json"
         request.write_text(json.dumps({
-            "macro": macro, "package": dependency, "adapter": adapter, "args": arguments,
+            "macros": bindings, "adapter": adapter, "context": data,
             "template": template, "dry_run": dry_run, "no_cache": no_cache,
             "versions": versions,
         }, allow_nan=False), encoding="utf-8")

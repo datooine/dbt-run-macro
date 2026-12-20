@@ -6,7 +6,17 @@ from pathlib import Path
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tiny_package"
 GUARD = Path(__file__).parent / "offline_guard"
-LOCAL = json.dumps({"local": str(FIXTURE.resolve())})
+LOCAL_SOURCE = {"local": str(FIXTURE.resolve())}
+LOCAL = json.dumps(LOCAL_SOURCE)
+SECOND_FIXTURE = FIXTURE.parent / "second_package"
+SECOND_SOURCE = {"local": str(SECOND_FIXTURE.resolve())}
+
+
+def binding(name, *, alias=None, package=None):
+    result = {"name": name, "package": LOCAL_SOURCE if package is None else package}
+    if alias is not None:
+        result["alias"] = alias
+    return result
 
 
 def offline_environment(root: Path) -> dict:
@@ -24,9 +34,11 @@ def offline_environment(root: Path) -> dict:
     }
 
 
-def git_package(root: Path) -> str:
-    checkout = root / "git-fixture"
-    shutil.copytree(FIXTURE, checkout)
+def git_package(root: Path, *, subdirectory=None, checkout_name="git-fixture") -> str:
+    checkout = root / checkout_name
+    destination = checkout / subdirectory if subdirectory else checkout
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(FIXTURE, destination)
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     for command in (
@@ -36,4 +48,7 @@ def git_package(root: Path) -> str:
     ):
         subprocess.run(["git", *command], cwd=checkout, env=env, check=True, capture_output=True)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, env=env).decode().strip()
-    return json.dumps({"git": checkout.as_uri(), "revision": revision})
+    entry = {"git": checkout.as_uri(), "revision": revision}
+    if subdirectory:
+        entry["subdirectory"] = subdirectory
+    return json.dumps(entry)

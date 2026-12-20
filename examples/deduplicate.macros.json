@@ -1,0 +1,6 @@
+[
+  {
+    "name": "deduplicate",
+    "package": "dbt-labs/dbt_utils@1.4.1"
+  }
+]

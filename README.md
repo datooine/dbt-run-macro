@@ -2,13 +2,11 @@
 
 **Put dbt's macro ecosystem to work in your application.**
 
-dbt packages are full of useful SQL logic, from surrogate keys to reusable
-expressions. Reusing a single macro usually means creating and configuring a
-dbt project first.
+dbt packages offer a wealth of reusable SQL logic, from simple expressions to complex transformations. Yet leveraging even a single macro typically requires setting up and configuring an entire dbt project.
 
 `dbt-run-macro` puts SQL-generating package macros one Python call or CLI command
-away. Choose a package, pass arguments, and get SQL back, without maintaining a
-dbt project or configuring warehouse credentials.
+away. Choose packages, call their macros inside a SQL template, and get SQL
+back without maintaining a dbt project or configuring warehouse credentials.
 
 It's a building block for embedding dbt into SaaS products: reuse dbt's macro
 ecosystem in your APIs, application features, and data workflows, while your
@@ -20,22 +18,20 @@ python -m pip install dbt-run-macro
 
 ## How it works
 
-Choose a macro, its package, and an adapter; pass the macro's named arguments;
-get back rendered SQL. In Python, `args` is a dictionary. On the command line,
-`--args` is the same mapping encoded as JSON.
+Write a complete SQL template and declare the package macros you want to use. Each
+binding selects a macro by `name` and package source, with an optional local
+`alias`. Call those aliases with ordinary Jinja positional or named arguments.
+Values supplied through `context` are available under `data`.
 
-These two examples use `dbt-labs/dbt_utils@1.4.1` with BigQuery and inline data.
-They illustrate how to compose a macro that returns an expression and one that
-returns a complete query.
+These examples use the public package `dbt-labs/dbt_utils@1.4.1` with BigQuery.
+They compile SQL without executing it or requiring warehouse credentials.
+Initial dependency downloads may require network access.
 
-### 1. Generate surrogate keys: place an expression in a SELECT
+### Generate surrogate keys inside a SELECT
 
-`generate_surrogate_key` accepts a `field_list` of SQL column expressions and
-returns a hash expression. To make that expression part of a complete query,
-provide a template that supplies the input rows, output columns, and alias.
-`{{ macro() }}` marks where to invoke the selected macro with your arguments.
-
-Save this template as `generate_surrogate_key.sql`:
+`generate_surrogate_key` returns a SQL expression. The template supplies its
+input rows and enclosing `SELECT`; macro arguments live directly in the call.
+Save this as `generate_surrogate_key.sql`:
 
 ```sql
 WITH orders AS (
@@ -46,7 +42,7 @@ WITH orders AS (
 SELECT
     customer_id,
     order_id,
-    {{ macro() }} AS surrogate_key
+    {{ surrogate_key(field_list=['customer_id', 'order_id']) }} AS surrogate_key
 FROM orders
 ```
 
@@ -54,329 +50,321 @@ FROM orders
 
 ```python
 from pathlib import Path
-from dbt_run_macro import invoke
+from dbt_run_macro import render
 
-sql = invoke(
-    "generate_surrogate_key",
-    "dbt-labs/dbt_utils@1.4.1",
+sql = render(
+    Path("generate_surrogate_key.sql").read_text(encoding="utf-8"),
+    [{
+        "name": "generate_surrogate_key",
+        "alias": "surrogate_key",
+        "package": "dbt-labs/dbt_utils@1.4.1",
+    }],
     "bigquery",
-    args={"field_list": ["customer_id", "order_id"]},
-    template=Path("generate_surrogate_key.sql").read_text(encoding="utf-8"),
 )
 print(sql, end="")
 ```
 
-The first three arguments select the macro, the dbt Hub package and version,
-and the adapter. `field_list` is a named argument to the macro itself. Python's
-`template` parameter takes the template's **source text**, which this example
-reads from the file.
+`surrogate_key` is the template's callable alias. Its `field_list` contains SQL
+column expressions. Python receives template **source text**.
 
-**CLI / shell script**
+**CLI**
 
-```sh
-dbt-run-macro generate_surrogate_key dbt-labs/dbt_utils@1.4.1 bigquery \
-  --args '{"field_list":["customer_id","order_id"]}' \
-  --template generate_surrogate_key.sql > surrogate_keys.sql
+Save the same binding list as `generate_surrogate_key.macros.json`:
+
+```json
+[
+  {
+    "name": "generate_surrogate_key",
+    "alias": "surrogate_key",
+    "package": "dbt-labs/dbt_utils@1.4.1"
+  }
+]
 ```
 
-The CLI passes the same named arguments through `--args`. Its `--template`
-option takes a **file path**. The resulting SQL contains the enclosing `SELECT`
-with the macro's expression in the `surrogate_key` column.
+```sh
+dbt-run-macro generate_surrogate_key.sql --adapter bigquery \
+  --macros generate_surrogate_key.macros.json > surrogate_keys.sql
+```
 
-### 2. Deduplicate customer updates: pass a query as CTE input
+The CLI reads the SQL template and macro bindings from files. The generated SQL
+contains the enclosing `SELECT` with the hash expression in `surrogate_key`.
 
-`deduplicate` returns a complete query. Give it rows through a `$cte` descriptor
-and specify how to group and order them. Here, the generated query keeps the
-latest update for each customer.
+### Deduplicate customer updates with a CTE input
+
+`deduplicate` returns a complete query. The same template interface lets you
+place that query after input CTE definitions. Save this as `deduplicate.sql`:
+
+```sql
+WITH {{ input_ctes() }}
+{{ deduplicate(
+    relation=data.updates,
+    partition_by='customer_id',
+    order_by='updated_at DESC'
+) }}
+```
 
 **Python SDK**
 
 ```python
-from dbt_run_macro import invoke
+from pathlib import Path
+from dbt_run_macro import render
 
-input_sql = (
-    "SELECT 1 AS customer_id, 10 AS updated_at "
-    "UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30"
-)
-
-sql = invoke(
-    "deduplicate",
-    "dbt-labs/dbt_utils@1.4.1",
+sql = render(
+    Path("deduplicate.sql").read_text(encoding="utf-8"),
+    [{"name": "deduplicate", "package": "dbt-labs/dbt_utils@1.4.1"}],
     "bigquery",
-    args={
-        "relation": {"$cte": input_sql},
-        "partition_by": "customer_id",
-        "order_by": "updated_at DESC",
+    context={
+        "updates": {
+            "$cte": "SELECT 1 AS customer_id, 10 AS updated_at "
+                    "UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30"
+        }
     },
 )
 print(sql, end="")
 ```
 
-`relation`, `partition_by`, and `order_by` are the macro's named arguments.
-`{"$cte": input_sql}` tells `dbt-run-macro` to create an input CTE and pass its
-generated identifier string as `relation`. The partition and order expressions
-are passed through to the macro as strings.
+Omitting `alias` makes the macro callable as `deduplicate`. The `$cte` descriptor
+creates an input CTE and exposes its generated identifier string as
+`data.updates`. It is not a native Relation. An ordinary string does not create
+a CTE. `input_ctes()` emits the CTE definitions; the template supplies `WITH`
+and the complete query. The tool does not add a query wrapper automatically.
 
-Because this macro already returns a complete `SELECT`, no template is needed.
-The tool adds the input CTE and wraps the macro's result in a final query
-automatically.
+**CLI**
 
-**CLI / shell script**
+Save the binding list as `deduplicate.macros.json`:
 
-```sh
-dbt-run-macro deduplicate dbt-labs/dbt_utils@1.4.1 bigquery \
-  --args '{
-    "relation": {
-      "$cte": "SELECT 1 AS customer_id, 10 AS updated_at UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30"
-    },
-    "partition_by": "customer_id",
-    "order_by": "updated_at DESC"
-  }' > deduplicated.sql
+```json
+[
+  {"name": "deduplicate", "package": "dbt-labs/dbt_utils@1.4.1"}
+]
 ```
 
-Single quotes around the JSON keep the shell from expanding `$cte`.
-Both examples render SQL without executing it or requiring warehouse
-credentials; resolving the package for the first time may require network access.
-Runnable Python and shell versions are in [examples](examples/README.md).
+Save the context object as `deduplicate.context.json`:
+
+```json
+{
+  "updates": {
+    "$cte": "SELECT 1 AS customer_id, 10 AS updated_at UNION ALL SELECT 1, 20 UNION ALL SELECT 2, 30"
+  }
+}
+```
+
+```sh
+dbt-run-macro deduplicate.sql --adapter bigquery \
+  --macros deduplicate.macros.json --context deduplicate.context.json \
+  > deduplicated.sql
+```
+
+### Combine macros and repeat calls in one template
+
+Bind several macros, then call them wherever the SQL needs them. For example:
+
+```python
+from dbt_run_macro import render
+
+sql = render(
+    """
+    SELECT
+        {{ surrogate_key(['customer_id', 'order_id']) }} AS order_key,
+        {{ surrogate_key(['customer_id']) }} AS customer_key,
+        {{ safe_divide(numerator='revenue', denominator='quantity') }} AS unit_revenue
+    FROM raw.orders
+    WHERE quantity >= {{ data.minimum_quantity }}
+    """,
+    [
+        {
+            "name": "generate_surrogate_key",
+            "alias": "surrogate_key",
+            "package": "dbt-labs/dbt_utils@1.4.1",
+        },
+        {"name": "safe_divide", "package": "dbt-labs/dbt_utils@1.4.1"},
+    ],
+    "bigquery",
+    context={"minimum_quantity": 0},
+)
+print(sql, end="")
+```
+
+The repeated package source is resolved once. Each call receives its own
+arguments; calls can use template variables, loops, filters, and conditionals.
+The [runnable examples](examples/README.md) include all three demos with inline
+data, Python SDK scripts, CLI shell scripts, SQL templates, and JSON files.
 
 ## Requirements
 
 Requires Python 3.11+ and the full `dbt` v2 distribution (`>=2.0.20,<2.1`),
-installed as a dependency. This tool uses only the v2 engine; dbt Core 1.x and
-`dbt-oss` are not supported. BigQuery is the supported adapter, included with
-`dbt`; a separate `dbt-bigquery` Python package is not required. The former
-`dbt-run-macro[bigquery]` installation remains valid as a compatibility alias.
-The PyPI distribution is `dbt-run-macro`. It installs the `dbt-run-macro` command;
-the Python import is `dbt_run_macro`.
+installed as a dependency. BigQuery is the supported adapter and is included
+with `dbt`; a separate `dbt-bigquery` Python package is not required. The former
+`dbt-run-macro[bigquery]` installation remains a compatibility alias. The command
+is `dbt-run-macro`; the Python import is `dbt_run_macro`.
 
 Use a clean virtual environment when migrating from dbt Core 1.x or `dbt-oss`.
-Those distributions share Python namespace files with `dbt`; installing multiple
-engines into one environment is unsupported and rejected by the tool. Install
-`dbt-run-macro` in a newly created environment instead of upgrading over an
-existing engine installation.
+Those distributions share namespace files with `dbt`; mixed engine
+installations are unsupported and rejected.
 
-## Use the CLI
+This template API replaces the earlier `invoke` interface: move macro arguments
+into calls in the template and supply variables through `context` under `data`.
+The CLI now reads template, binding, and context files rather than a positional
+macro/package pair and `--args`.
+
+## CLI reference
 
 ```text
-dbt-run-macro <macro> <package> <adapter> [--args JSON] [--template PATH]
-           [--dry-run] [--no-cache] [--keep-project]
+dbt-run-macro model.sql --adapter bigquery --macros macros.json
+              [--context context.json] [--dry-run] [--no-cache] [--keep-project]
 ```
+
+The SQL input is a template file. `--macros` reads a JSON array of bindings;
+`--context` reads a JSON object and defaults to `{}`. JSON contents are supplied
+through files, rather than inline command arguments. Relative input file paths
+are resolved from the caller's working directory.
 
 Successful stdout contains only compiled SQL and a trailing newline. dbt logs,
 macro `log()`/`print()` output, errors, and retained project paths go to stderr.
-Failures never emit partial SQL. Exit codes are `0` for success, `1` for dependency
-or compilation failure, and `2` for invalid input or configuration. Help and
-`--version` are informational commands and print to stdout.
+Failures never emit partial SQL. Exit codes are `0` for success, `1` for
+dependency or compilation failure, and `2` for invalid input or configuration.
+Help and `--version` print to stdout. Redirect stdout to save SQL; the CLI does
+not execute generated statements.
 
-There is no execution command, `run-operation`, output-file option, or positional
-macro argument support. Redirect SQL with your shell.
-
-## Use Python
-
-The public function returns a plain `str`:
+## Python reference
 
 ```python
-def invoke(
-    macro: str,
-    package: str,
+from dbt_run_macro import render
+
+def render(
+    template: str,
+    macros: list[dict],
     adapter: str,
     *,
-    args: dict | None = None,
-    template: str | None = None,
+    context: dict | None = None,
 ) -> str: ...
 ```
 
-Python `template` is **source text**. CLI `--template` is a **file path**. Omitted
-arguments become an empty named-argument object, allowing macro defaults.
-Invalid inputs raise `ValueError`; dependency and compilation failures raise
-`RuntimeError`. Diagnostics are written to stderr, including from Python.
+`template` is source text, and the result is a plain `str`. Each binding has an
+unqualified macro `name`, a `package` source, and an optional `alias` that defaults
+to `name`. Aliases must be unique identifiers and cannot shadow reserved dbt or
+tool names, naming hooks, or `default__`/adapter dispatch implementations.
+All sources are resolved together, including transitive dependencies;
+repeated sources are deduplicated. An empty binding list permits plain SQL/Jinja
+templates.
+
+Installed packages also expose their normal dbt namespaces, so qualified calls
+such as `dbt_utils.safe_divide(...)` work alongside registered aliases.
+
+`context` supplies JSON-compatible values under `data`, so a key named `limit`
+is accessed as `data.limit`. Use bracket notation for arbitrary keys or names
+matching dictionary methods, such as `data['some-key']` or `data['values']`.
+Context does not replace dbt globals or imply SQL quoting. Invalid input raises `ValueError`;
+dependency and compilation failures raise `RuntimeError`. Diagnostics go to stderr.
 
 ## Package sources
 
-Dependency resolution and installation use `dbt deps`, including transitive
-dependencies and dbt's lock file. Supply one standard dependency entry as a JSON
-string, using the same fields as `packages.yml`:
+A binding's `package` accepts Hub shorthand or a native dependency object using
+dbt's `packages.yml` fields:
 
-| Source | Package argument |
+| Source | `package` value |
 | --- | --- |
-| dbt Hub | `'{"package":"dbt-labs/dbt_utils","version":"1.4.1"}'` |
-| Git | `'{"git":"https://github.com/owner/repo.git","revision":"v1.0.0"}'` |
-| Git subdirectory | `'{"git":"https://github.com/owner/repo.git","revision":"COMMIT_SHA","subdirectory":"dbt"}'` |
-| Local project | `'{"local":"/path/to/dbt-package"}'` |
-| dbt tarball | `'{"tarball":"https://example.org/package-1.0.0.tar.gz","name":"package_name"}'` |
+| dbt Hub shorthand | `"dbt-labs/dbt_utils@1.4.1"` |
+| dbt Hub object | `{"package":"dbt-labs/dbt_utils","version":"1.4.1"}` |
+| Git, including repositories outside Hub | `{"git":"https://github.com/owner/repo.git","revision":"v1.0.0"}` |
+| Git subdirectory | `{"git":"https://github.com/owner/repo.git","revision":"COMMIT_SHA","subdirectory":"dbt"}` |
+| Local project | `{"local":"/path/to/dbt-package"}` |
+| dbt tarball | `{"tarball":"https://example.org/package-1.0.0.tar.gz","name":"package_name"}` |
 
-`owner/package@version` is shorthand for a **dbt Hub** entry, following dbt's
-package source semantics. It does not guess whether a GitHub repository exists.
-Use a Git dependency entry for repositories outside dbt Hub. Hub versions and Git
-revisions are required. Native Hub version constraints are passed through to dbt
-and frozen by its resolved lock file; exact versions/commit SHAs are preferable
-for reproducible inputs. Relative local paths are resolved from the caller's
-working directory. Git dependencies require Git on `PATH`.
+`owner/package@version` always means a Hub dependency; it does not guess whether
+a GitHub repository exists. Hub versions and Git revisions are required. Prefer
+exact versions or full commit SHAs. Git branches and moved tags remain frozen
+in a cached snapshot until fresh resolution with `--no-cache`.
 
-The invocation targets the selected package's actual `dbt_project.yml` namespace,
-which may differ from its repository or Hub name. The macro name must be an
-unqualified identifier. Standard dbt dependency documentation is available at
-[dbt packages](https://docs.getdbt.com/docs/build/packages).
+Git dependencies require Git on `PATH`; subdirectory sparse checkout requires
+Git 2.26 or newer. The repository must contain `dbt_project.yml` at its root or
+the specified subdirectory. Relative local paths are resolved from the caller's
+working directory. The tool identifies the actual installed project namespace
+from dependency metadata, so repository and Hub names need not match it.
 
-The selected package and all transitive dependencies must support dbt v2.
-Check their `require-dbt-version` declarations, v2 compatibility badges on
-[dbt Hub](https://hub.getdbt.com/), and the macro's implementation. A package
-that worked with dbt Core 1.x may need an updated release, even when its selected
-macro only generates SQL. See dbt's [v2 package compatibility
-guidance](https://docs.getdbt.com/docs/build/packages#dbt-v2-package-compatibility).
-The examples use the [v2-compatible dbt-utils
-1.4.1 release](https://hub.getdbt.com/dbt-labs/dbt_utils/).
+Private Git repositories can use an explicit SSH Git URL, such as
+`{"git":"git@github.com:owner/private-macros.git","revision":"COMMIT_SHA"}`.
+Configure repository access and SSH authentication outside this tool; credentials
+are needed for package installation, not warehouse access. See dbt's
+[Git package and authentication documentation](https://docs.getdbt.com/docs/build/packages#ssh-key-method-cli-only).
 
-## Relations and CTE inputs
+Selected packages and their transitive dependencies must support dbt v2. Check
+`require-dbt-version`, package documentation, and [dbt Hub compatibility
+information](https://hub.getdbt.com/). Direct Git revisions must themselves be
+compatible; do not assume Hub-specific compatibility downloads apply to them.
 
-Arguments accept JSON-compatible strings, booleans, numbers, arrays, objects,
-and nulls. Integers must be between `-2**63` and `2**64 - 1`; values outside this
-range are rejected to avoid silent precision loss in the native engine.
-Floating-point values must be finite. Two singleton object forms receive special
-treatment, including when nested inside ordinary lists or dictionaries.
+## Context, Relations, and CTEs
 
-### Native Relation
+Context accepts strings, booleans, nulls, finite floats, arrays, and objects.
+Integers must be between `-2**63` and `2**64 - 1`; values outside this range are
+rejected to avoid native precision loss. Two singleton descriptor forms receive
+special treatment recursively in the static context:
 
 ```json
-{"relation":{"$relation":"my-project.raw.events"}}
+{
+  "table": {"$relation": "my-project.raw.events"},
+  "updates": {"$cte": "SELECT 1 AS customer_id, 10 AS updated_at"}
+}
 ```
 
-This becomes an actual adapter-specific dbt Relation, constructed without a
-warehouse request. BigQuery accepts three-part `project.dataset.table` paths or
-a single pair of backticks around the whole path, such as
-`` `my-project.raw.events` ``. Database names may contain hyphens; table partition
-and snapshot decorators are accepted. Individually quoted parts, whitespace,
-embedded dots, and other ambiguous formats are rejected with a format hint.
+`data.table` becomes a native BigQuery Relation without a warehouse request.
+Accepted identifiers have three parts, optionally enclosed together in one pair
+of backticks. Individually quoted parts, embedded dots, and whitespace are
+rejected. Project names may contain hyphens; table decorators are supported.
 
-For a macro that returns a complete query such as
-`SELECT COUNT(*) AS n FROM {{ relation }}`, no template is required.
+`data.updates` becomes a generated CTE identifier string. The template must call
+`input_ctes()` and place its definitions, `WITH`, commas, and query explicitly.
+The helper emits comma-separated definitions without `WITH`, or an empty string
+when no CTE inputs exist. It can also be called in a Jinja assignment. Multiple
+inputs receive distinct deterministic names. No result CTE or enclosing `SELECT`
+is added automatically.
 
-### SQL-backed CTE
-
-```json
-{"relation":{"$cte":"SELECT * FROM raw.events WHERE active"}}
-```
-
-This supplies a generated **identifier string**, not a native Relation. The tool
-places the input query in a CTE and passes its name to the macro. It is suitable
-for macros that interpolate a relation-like identifier into SQL; it cannot support
-catalog introspection on a physical relation.
-
-With no template, CTE inputs produce this statement shape:
-
-```sql
-WITH __dbt_run_macro_HASH_input_0 AS (
-    SELECT * FROM raw.events WHERE active
-),
-__dbt_run_macro_HASH_result AS (
-    -- selected macro's complete query
-)
-SELECT * FROM __dbt_run_macro_HASH_result
-```
-
-CTE descriptors contain SQL text; embedded Jinja is not evaluated. Multiple CTE
-inputs receive distinct, deterministic names. The automatic wrapper
-assumes the macro returns a query suitable for a CTE body. SQL fragments need a
-custom template. Input SQL and Jinja templates are trusted code-generation input;
-this tool is not a SQL sandbox.
-
-Descriptors must contain exactly one reserved key with a nonempty string value.
-Mixing a reserved key with extra fields is an error. Other dictionaries retain
-their ordinary JSON meaning. Ordinary string arguments are serialized as data
-and are never reinterpreted as Jinja source.
-
-## Templates
-
-Use `{{ macro() }}` to invoke the selected macro with its typed named arguments.
-For example, a ratio macro returning an expression can use:
-
-```sql
-SELECT {{ macro() }} AS ratio
-FROM raw.orders
-```
-
-`{{ input_ctes() }}` emits comma-separated input CTE definitions, without `WITH`:
-
-```sql
-WITH
-{{ input_ctes() }},
-result AS (
-    {{ macro() }}
-)
-SELECT * FROM result
-```
-
-Templates with CTE arguments must include `input_ctes()`. Without CTE arguments,
-it emits an empty string. The template controls valid SQL placement and commas.
-Templates must contain at least one active `macro()` placeholder. Both placeholders
-take zero arguments and appear in Jinja output expressions; filters are supported.
-Ordinary dbt Jinja, local variables, loops, comments, raw blocks, and whitespace
-control remain available. Placeholder text inside strings, comments, and raw
-blocks is left alone. Rendering does not infer whether the macro returns an
-expression, predicate, column list, or complete query.
+Descriptors must have exactly one reserved key and a nonempty string value.
+Define them in `context`, not as Jinja dictionaries constructed inside the SQL
+template. CTE SQL and ordinary string values are data; embedded Jinja is not
+re-evaluated. Macro arguments in the template follow normal dbt Jinja semantics.
 
 ## Offline behavior and limitations
 
-Each invocation creates an isolated disposable project, installs/restores its
-dependencies, generates `models/__invoke.sql`, and invokes the full `dbt` v2
-engine in a separate worker process. It never runs or materializes the generated
-model. This is v2 compilation, with v2's macro and package compatibility rules.
+Each call creates a disposable dbt project, installs or restores its dependency
+tree, generates a model from the complete template, and compiles it in a separate
+worker. The dummy BigQuery profile requires no warehouse credentials. Warehouse
+introspection and SQL static analysis are disabled; SQL is not checked against
+BigQuery and is never executed or materialized.
 
-Supported pure SQL-generating macros need no warehouse credentials. The
-generated BigQuery profile uses dummy values. Compilation disables warehouse
-introspection and SQL static analysis; it renders Jinja without validating the
-result against BigQuery.
-
-**Dependency downloads can require network access.** A warm dependency cache or
-a fully local dependency tree supplies package inputs for offline rendering.
-Linux validation with dbt 2.0.20 rendered a native Relation using a fresh
-`XDG_CACHE_HOME` while native IPv4/IPv6 socket creation was blocked; this render
-path did not require a separate driver download. Upstream dbt modes that
-initialize warehouse connections may download drivers on first use.
-`--dry-run` still resolves dependencies; it prints generated files to stderr
-without compiling or verifying that the selected macro exists.
+Package downloads can require network access. Cached dependencies or a fully
+local dependency tree permit offline package resolution. Linux tests block native
+IPv4/IPv6 socket creation and use a fresh dbt cache. Other platforms use Python
+socket interception; that guard does not establish native offline behavior there.
 
 Macros using `run_query`, catalog introspection, warehouse-dependent adapter
-methods, or operational side effects are unsupported. dbt's underlying failure is
-reported; an adapter error alone is not proof that the macro queried a warehouse.
-Packages requiring additional project configuration or undeclared resources can
-also fail with their dbt errors. Successful compilation does not validate SQL
-against BigQuery.
-
-A conservative compatibility check examines the generated wrapper and its
-reachable macro dependencies before returning SQL. It rejects catalog method
-references, such as `adapter.get_columns_in_relation`, and dynamic adapter method
-lookup, including in conditional branches that would not execute. Calls to
-methods with catalog names are rejected on any object, including helper
-arguments. Package macro functions with the same names remain allowed when
-their implementations only generate SQL. Unrelated macros elsewhere in the
-package are not checked. This rejects known catalog access that dbt v2 may
-otherwise render using placeholder metadata. Macro execution is not sandboxed.
-
-BigQuery is the only supported adapter. Adapter profiles and identifier
-parsers live behind an internal registry to allow future adapters without
-changing `invoke()`. Other adapters require their own offline validation before
-being enabled. No database credentials are read from your dbt profiles.
+methods, or operational side effects are unsupported. A conservative check of
+the model and reachable macro dependencies rejects known catalog access and
+dynamic adapter method lookup, including in inactive branches. Calls to methods
+with catalog names are also rejected on object receivers. SQL-generating package
+macro functions with those names remain allowed. Unrelated package macros do
+not block rendering. This compatibility check is not an execution sandbox;
+templates and package code are trusted inputs.
 
 ## Cache and troubleshooting
 
-- Dependency snapshots live in the platform's user cache directory for `dbt-run-macro`.
-  Set `DBT_RUN_MACRO_CACHE_DIR` to choose a different cache directory.
-- Cache identity includes the dependency declaration, dbt v2 engine version,
-  selected adapter, and resolved dependency lock state. Macro arguments and
-  templates do not affect it.
-- Process locks and atomic publication protect concurrent calls. Models, profiles,
-  and compiled artifacts are always invocation-specific.
-- Mutable local dependencies, including transitive local dependencies, bypass the
-  persistent cache. Corrupt or incomplete cache records are rebuilt.
-- `--no-cache` bypasses cache reads and writes and performs fresh resolution.
-  Use it to refresh a branch, moved tag, or version constraint.
-- `--keep-project` retains the generated workspace on success or failure and
-  reports its path on stderr. Otherwise it is removed.
+- Dependency snapshots live in the platform user cache for `dbt-run-macro`.
+  Set `DBT_RUN_MACRO_CACHE_DIR` to choose another directory.
+- Cache identity includes the combined dependency declarations, dbt engine and
+  adapter versions, and resolved lock state. Templates, aliases, context, and
+  call arguments do not change the dependency cache identity.
+- Process locks and atomic publication protect concurrent calls. Models,
+  profiles, and compiled artifacts are specific to each invocation.
+- Local dependencies, including transitive local dependencies, bypass persistent
+  caching. Invalid cache records are rebuilt.
+- `--no-cache` bypasses reads and writes and resolves fresh dependencies.
+- `--dry-run` resolves dependencies and prints generated files to stderr without
+  compiling or verifying macro existence. It may download packages.
+- `--keep-project` retains and reports the workspace on success or failure.
 
-For macro errors, check its named arguments, whether it returns a complete query
-or a fragment, and whether it requires a warehouse. The bundled
-[dbt-run-macro skill](skills/dbt-run-macro/SKILL.md) provides assistant-facing guidance.
+For macro failures, inspect argument names, SQL shape, and warehouse requirements.
+The bundled [assistant skill](skills/dbt-run-macro/SKILL.md) describes the same
+full-template workflow.
 
 ## Development and validation
 
@@ -384,60 +372,33 @@ or a fragment, and whether it requires a warehouse. The bundled
 uv sync --locked
 uv run --locked ruff check .
 uv run --locked python -m unittest discover -s tests -v
+uv run --locked python -m unittest discover -s tests/smoke -v
 uv build --no-sources
+uv run --locked python scripts/smoke_distribution.py --distribution-dir dist
 uv run --locked python scripts/benchmark.py
 ```
 
-Run the [real-package demo smoke tests](tests/smoke/test_examples.py) separately:
+The default test suite uses local fixtures. The separate
+[real-package smoke tests](tests/smoke/test_examples.py) warm the pinned Hub
+package online with a dry run, then render the three shipped demos through both
+Python and the actual CLI with native network access blocked on Linux. They
+also fetch dbt-utils directly from public Git at commit
+`49b932cb1f6fd0f7dfbf9048512db6415f570b20`, bypassing Hub downloads, then compile
+with native network access blocked. They check compiled SQL and SDK/CLI
+agreement without executing statements.
 
-```sh
-uv run --locked python -m unittest discover -s tests/smoke -v
-```
+CI configures Python 3.11–3.13 on Linux, Python 3.12 on Windows/macOS, and a
+separate Ubuntu/Python 3.12 example smoke job. The source distribution includes
+examples and their SQL/JSON inputs, fixtures, tests, scripts, and Agent Skills
+documentation. Distribution checks install wheel and source artifacts in clean
+environments, run SDK/CLI calls outside the checkout, and verify that example
+files are present in the source archive.
 
-These four checks execute the example files from outside the checkout, compare
-the Python and CLI SQL, and verify that diagnostics stay on stderr. They warm
-the pinned `dbt-utils` dependency cache online, then render with native networking
-blocked on Linux. CI runs them in a separate Ubuntu/Python 3.12 job. Default test
-discovery in `tests` runs only the local fixture suite.
-
-`uv.lock` is versioned. CI tests Python 3.11–3.13 on Linux and Python 3.12 on
-Windows/macOS. Integration tests use the tiny v2-compatible local fixture package
-and a temporary Git repository, with no warehouse credentials or remote package
-downloads. On Linux, a test-only native guard blocks IPv4/IPv6 socket creation
-by dbt and its subprocesses. Other platforms use Python socket interception;
-native offline behavior has not been established there by this guard.
-
-Local validation on 2026-12-20 passed on Linux with Python 3.11.13, 3.12.3, and
-3.13.7 using dbt 2.0.20. The README's dbt-utils 1.4.1 examples were also exercised
-through Python and the CLI, including SQL-only stdout from outside the checkout.
-Wheel and source distributions were installed and exercised in clean
-environments. Windows/macOS execution is configured in CI and has not been
-verified locally.
-
-`scripts/benchmark.py` measures fresh dependency resolution and warm invocations
-separately, including subprocess startup, using a local Git fixture. It sets no
-performance threshold. Use `--package` to measure another standard package
-reference. The cache reuses dependencies, not an initialized engine or parsed
-project. Results vary with machine load and dependency versions; the local Git
-fixture excludes remote package download latency.
-
-A local benchmark on 2026-12-20 with Linux x86_64, Python 3.12.3, dbt 2.0.20,
-and the temporary Git fixture measured:
-
-| Invocation | Seconds |
-| --- | ---: |
-| Cold dependency resolution and compile | 0.75 |
-| First warm invocation | 1.10 |
-| Second warm invocation | 0.82 |
-| Third warm invocation | 0.65 |
-| Warm median | 0.82 |
-
-Each call starts a fresh worker. A warm dependency cache does not guarantee that
-an individual invocation is faster; these observations are not a performance
-threshold.
-
-The source distribution includes the examples, fixture, tests, scripts, and
-Agent Skills documentation. The wheel contains the Python library and command.
+`scripts/benchmark.py` measures a fresh dependency cache and warm template
+renders separately using a temporary local Git fixture. Each call starts a new
+worker. The cache reuses dependencies, not an initialized engine or parsed
+project. A warm call is not guaranteed to be faster; there is no performance
+threshold. Remote package download latency is excluded by the local fixture.
 
 ## Publishing releases
 

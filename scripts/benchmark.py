@@ -1,4 +1,4 @@
-"""Measure cold dependency resolution and warm calls, including worker startup."""
+"""Measure cold dependency resolution and warm template renders, including worker startup."""
 
 import argparse
 import json
@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from dbt_run_macro import invoke
+from dbt_run_macro import render
 from dbt_run_macro.adapters import runtime_versions
 
 
@@ -25,6 +25,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dbt-run-macro-benchmark-") as temporary:
         root = Path(temporary).resolve()
         package = options.package
+        if package and package.lstrip().startswith("{"):
+            package = json.loads(package)
         if not package:
             source = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "tiny_package"
             checkout = root / "fixture"
@@ -36,12 +38,16 @@ def main():
             ):
                 subprocess.run(["git", *command], cwd=checkout, check=True, capture_output=True)
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout).decode().strip()
-            package = json.dumps({"git": checkout.as_uri(), "revision": sha})
+            package = {"git": checkout.as_uri(), "revision": sha}
         os.environ["DBT_RUN_MACRO_CACHE_DIR"] = str(root / "cache")
         timings = []
         for _ in range(options.warm_runs + 1):
             start = time.perf_counter()
-            invoke(options.macro, package, "bigquery")
+            render(
+                "{{ benchmark_macro() }}",
+                [{"name": options.macro, "alias": "benchmark_macro", "package": package}],
+                "bigquery",
+            )
             timings.append(time.perf_counter() - start)
         print(json.dumps({
             "versions": runtime_versions("bigquery"), "cold_seconds": timings[0],

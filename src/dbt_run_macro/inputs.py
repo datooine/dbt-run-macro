@@ -1,31 +1,69 @@
-"""Validate invocation data and generate dbt/Jinja source without evaluating it."""
+"""Validate render inputs and generate native dbt/Jinja source."""
 
 import hashlib
 import json
 import math
 import re
 
-from jinja2 import Environment, TemplateSyntaxError
+from jinja2 import Environment, TemplateSyntaxError, nodes
 
 from .adapters import get_adapter
+from .dependencies import parse_package
 
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-RESERVED = {"$relation", "$cte"}
+DESCRIPTORS = {"$relation", "$cte"}
+ENVIRONMENT = Environment(extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"])
+# Aliases are project-level macros, so they must not replace dbt/Jinja globals.
+RESERVED_ALIASES = set(ENVIRONMENT.globals) | {
+    "adapter", "api", "builtins", "config", "context", "data", "input_ctes",
+    "var", "ref", "source", "return", "env_var", "log", "print", "exceptions",
+    "modules", "flags", "target", "this", "model", "execute", "run_query",
+    "statement", "load_result", "store_result", "store_raw_result", "validation",
+    "graph", "results", "selected_resources", "invocation_id", "run_started_at",
+    "dbt_version", "project_name", "schema", "database", "sql", "pre_hooks",
+    "post_hooks", "fromjson", "tojson", "fromyaml", "toyaml", "set", "set_strict",
+    "zip", "zip_strict", "as_bool", "as_number", "as_native", "as_text",
+    "local_md5", "debug", "doc", "is_incremental", "dbt", "dbt_bigquery",
+    "true", "false", "none", "True", "False", "None", "not",
+    "generate_database_name", "generate_schema_name", "generate_alias_name",
+    "get_where_subquery",
+}
 
 
-def validate(macro: str, adapter: str, args: dict | None, template: str | None) -> dict:
-    if not isinstance(macro, str) or not IDENTIFIER.fullmatch(macro):
-        raise ValueError("macro must be an unqualified identifier, for example count_events")
+def validate(template: str, macros: list, adapter: str, context: dict | None) -> tuple[list, dict]:
+    """Normalize bindings and context without executing template or package code."""
     selected = get_adapter(adapter)
-    if args is None:
-        args = {}
-    if not isinstance(args, dict):
-        raise ValueError("args must be a JSON object of named macro arguments")
-    if template is not None and not isinstance(template, str):
-        raise ValueError("template must be SQL/Jinja source text, not a file path object")
-    if any(not isinstance(key, str) or not IDENTIFIER.fullmatch(key) for key in args):
-        raise ValueError("Named macro argument keys must be identifiers")
-
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("template must be nonempty SQL/Jinja source text, not a file path object")
+    if not isinstance(macros, list):
+        raise ValueError("macros must be a list of macro bindings")
+    bindings = []
+    aliases = set()
+    for index, binding in enumerate(macros):
+        path = f"macros[{index}]"
+        if not isinstance(binding, dict) or set(binding) - {"name", "alias", "package"}:
+            raise ValueError(f"{path} must contain name, package, and optionally alias")
+        name = binding.get("name")
+        alias = binding.get("alias", name)
+        for field, value in (("name", name), ("alias", alias)):
+            if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+                raise ValueError(f"{path}.{field} must be an unqualified identifier")
+        if alias in RESERVED_ALIASES or alias.startswith("__dbt_run_macro_"):
+            raise ValueError(f"Reserved macro alias {alias!r} at {path}")
+        if alias.startswith(("default__", f"{adapter}__")):
+            raise ValueError(f"Macro alias {alias!r} would override adapter dispatch at {path}")
+        if alias in aliases:
+            raise ValueError(f"Duplicate macro alias {alias!r}")
+        aliases.add(alias)
+        try:
+            package = parse_package(binding.get("package"))
+        except ValueError as exc:
+            raise ValueError(f"{path}.package: {exc}") from exc
+        bindings.append({"name": name, "alias": alias, "package": package})
+    if context is None:
+        context = {}
+    if not isinstance(context, dict):
+        raise ValueError("context must be a JSON object")
     active = set()
 
     def visit(value, path):
@@ -37,7 +75,7 @@ def validate(macro: str, adapter: str, args: dict | None, template: str | None) 
                 if isinstance(value, dict):
                     if any(not isinstance(key, str) for key in value):
                         raise ValueError(f"JSON object keys must be strings at {path}")
-                    reserved = RESERVED.intersection(value)
+                    reserved = DESCRIPTORS.intersection(value)
                     if reserved:
                         if len(value) != 1:
                             raise ValueError(f"A descriptor must contain exactly one key at {path}")
@@ -68,15 +106,20 @@ def validate(macro: str, adapter: str, args: dict | None, template: str | None) 
         else:
             raise ValueError(f"Expected a JSON-compatible value at {path}")
 
-    visit(args, "args")
-    # Validate placeholder use before installing any dependencies.
-    if template is not None:
-        _, calls = replace_placeholders(template, "selected_macro()", "input_definitions()")
-        if not calls["macro"]:
-            raise ValueError("A template must contain a {{ macro() }} placeholder")
-        if has_cte(args) and not calls["input_ctes"]:
-            raise ValueError("Templates with $cte arguments must contain {{ input_ctes() }}")
-    return args
+    visit(context, "context")
+    try:
+        tree = ENVIRONMENT.parse(template)
+    except TemplateSyntaxError as exc:
+        raise ValueError(f"Malformed template at line {exc.lineno}: {exc.message}") from exc
+    cte_calls = [
+        call for call in tree.find_all(nodes.Call)
+        if isinstance(call.node, nodes.Name) and call.node.name == "input_ctes"
+    ]
+    if any(call.args or call.kwargs or call.dyn_args or call.dyn_kwargs for call in cte_calls):
+        raise ValueError("input_ctes() takes no arguments")
+    if has_cte(context) and not cte_calls:
+        raise ValueError("Templates with $cte context inputs must call input_ctes()")
+    return bindings, context
 
 
 def has_cte(value) -> bool:
@@ -93,52 +136,8 @@ def literal(value) -> str:
     return f"fromjson({json.dumps(encoded, ensure_ascii=True)})"
 
 
-def replace_placeholders(source: str, macro_call: str, cte_call: str) -> tuple[str, dict]:
-    """Rewrite bare zero-argument calls in output expressions, respecting Jinja tokens."""
-    replacements = {"macro": macro_call, "input_ctes": cte_call}
-    counts = dict.fromkeys(replacements, 0)
-    try:
-        tokens = list(Environment(keep_trailing_newline=True).lex(source))
-    except TemplateSyntaxError as exc:
-        raise ValueError(f"Malformed template: {exc}") from exc
-    output = []
-    in_expression = False
-    previous = None
-    index = 0
-    while index < len(tokens):
-        _, kind, text = tokens[index]
-        if kind == "variable_begin":
-            in_expression = True
-            previous = None
-        elif kind == "variable_end":
-            in_expression = False
-        if in_expression and kind == "name" and text in replacements and previous != ".":
-            following = index + 1
-            while following < len(tokens) and tokens[following][1] == "whitespace":
-                following += 1
-            if following < len(tokens) and tokens[following][2] == "(":
-                closing = following + 1
-                while closing < len(tokens) and tokens[closing][1] == "whitespace":
-                    closing += 1
-                if closing >= len(tokens) or tokens[closing][2] != ")":
-                    raise ValueError(f"Template placeholder {text}() takes no arguments")
-                output.append(replacements[text])
-                counts[text] += 1
-                index = closing + 1
-                previous = ")"
-                continue
-        output.append(text)
-        if kind != "whitespace":
-            previous = text
-        index += 1
-    return "".join(output), counts
-
-
-def generate_model(macro: str, namespace: str, adapter: str, args: dict, template: str | None):
-    if not IDENTIFIER.fullmatch(namespace):
-        raise ValueError(f"Invalid dbt package namespace {namespace!r}")
-    seed = json.dumps([namespace, macro, args, template], sort_keys=True, ensure_ascii=True)
-    # Avoid accidental collisions with names explicitly present in supplied SQL/templates.
+def _prepare_context(template: str, adapter: str, context: dict) -> tuple[str, str]:
+    seed = json.dumps([adapter, context, template], sort_keys=True, ensure_ascii=True)
     salt = 0
     while True:
         digest = hashlib.sha256(f"{salt}:{seed}".encode()).hexdigest()[:16]
@@ -167,17 +166,34 @@ def generate_model(macro: str, namespace: str, adapter: str, args: dict, templat
             return "[" + ", ".join(expression(item) for item in value) + "]"
         return literal(value)
 
-    preamble = "{% set " + prefix + "_args = " + expression(args) + " %}\n"
-    macro_call = f"{namespace}.{macro}(**{prefix}_args)"
+    data = expression(context)
     definitions = ",\n".join(f"{name} AS (\n{sql}\n)" for name, sql in ctes)
-    if template is not None:
-        body, _ = replace_placeholders(template, macro_call, literal(definitions))
-    elif ctes:
-        body = (
-            "WITH {{ " + literal(definitions) + " }},\n" + f"{prefix}_result AS (\n"
-            "{{ " + macro_call + " }}\n)\n"
-            f"SELECT * FROM {prefix}_result"
+    return data, definitions
+
+
+def generate_model(template: str, adapter: str, context: dict) -> str:
+    data, _ = _prepare_context(template, adapter, context)
+    return "{% set data = " + data + " %}\n" + template
+
+
+def generate_macros(
+    bindings: list[dict], template: str = "", adapter: str = "bigquery", context: dict | None = None,
+) -> str:
+    """Generate real dbt wrappers, preserving native macro return values."""
+    _, definitions = _prepare_context(template, adapter, context or {})
+    source = [
+        "{% macro input_ctes() %}{{ return(" + literal(definitions) + ") }}{% endmacro %}",
+    ]
+    for binding in bindings:
+        namespace = binding["namespace"]
+        if not IDENTIFIER.fullmatch(namespace):
+            raise ValueError(f"Invalid dbt package namespace {namespace!r}")
+        source.append(
+            "{% macro " + binding["alias"] + "() %}"
+            "{% if caller is defined %}{{ return("
+            + namespace + "." + binding["name"] + "(*varargs, caller=caller, **kwargs)) }}"
+            "{% else %}{{ return("
+            + namespace + "." + binding["name"] + "(*varargs, **kwargs)) }}"
+            "{% endif %}{% endmacro %}"
         )
-    else:
-        body = "{{ " + macro_call + " }}"
-    return preamble + body
+    return "\n".join(source) + "\n"

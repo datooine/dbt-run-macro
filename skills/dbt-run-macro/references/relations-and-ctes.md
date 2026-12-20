@@ -1,34 +1,47 @@
 # Relations and SQL-backed CTEs
 
-Pass a physical BigQuery table as a native Relation:
+Place descriptors in the static `context` object, which is exposed under `data`.
+They work recursively in arrays and ordinary objects.
+
+## Native Relation
 
 ```json
-{"relation":{"$relation":"my-project.raw.events"}}
+{"table":{"$relation":"my-project.raw.events"}}
 ```
 
-Accepted identifiers have exactly three parts, optionally wrapped together in
-one pair of backticks. Individually quoted parts and embedded dots are rejected.
-The dbt adapter supplies quoting; no warehouse request creates the Relation.
+`data.table` becomes a native BigQuery Relation constructed without a warehouse
+request. Pass it to a SQL-generating macro expecting a Relation. Identifiers
+have exactly three parts, optionally enclosed together in one pair of backticks.
+Individually quoted parts, embedded dots, and whitespace are rejected. The dbt
+adapter supplies quoting; project names may contain hyphens and table decorators
+are accepted.
 
-Pass a query as a generated CTE identifier string:
+## Query-backed CTE
 
 ```json
-{"relation":{"$cte":"SELECT * FROM raw.events WHERE active"}}
+{"updates":{"$cte":"SELECT 1 AS customer_id, 10 AS updated_at"}}
 ```
 
-This works when the macro interpolates an identifier into SQL. It does not give
-the macro a native Relation and cannot provide catalog metadata. Inspect the
-macro before substituting a CTE for a Relation argument.
+`data.updates` becomes a generated identifier string, not a native Relation.
+It works with macros that interpolate relation-like identifiers into SQL; it
+cannot provide catalog metadata. The template must explicitly emit the input
+CTE definitions with `input_ctes()`:
 
-Descriptors work recursively in lists and ordinary JSON objects. They must have
-exactly one reserved key and a nonempty string value. Ordinary strings are data,
-not Jinja expressions. Other JSON values retain their types. Integers must be
-between `-2**63` and `2**64 - 1`, including in nested values; floating-point
-values must be finite. Out-of-range integers are rejected to prevent silent
-precision loss in the native engine.
+```sql
+WITH {{ input_ctes() }}
+{{ deduplicate(data.updates, 'customer_id', 'updated_at DESC') }}
+```
 
-Without a template, CTE inputs wrap the selected macro's SQL in a result CTE and
-select from it. The macro must therefore return a complete query suitable for a
-CTE body. Multiple inputs receive unique deterministic identifiers. For fragments
-or custom composition, use a template with `{{ input_ctes() }}`; see
-[templates](templates.md).
+The tool does not add a result wrapper. Multiple inputs receive distinct,
+deterministic identifiers. The template owns `WITH`, commas, and surrounding
+query composition; see [templates](templates.md).
+
+Descriptors require exactly one reserved key and a nonempty string value.
+Defining a `$cte` dictionary dynamically inside Jinja does not register a CTE.
+CTE SQL and ordinary strings are data, so embedded Jinja is not re-evaluated.
+An ordinary SQL string does not automatically create a CTE.
+
+Other JSON values retain their types. Integers must be between `-2**63` and
+`2**64 - 1`, including in nested values; floats must be finite. Context keys may
+be arbitrary strings, accessible through `data['some-key']` when dot notation
+is unsuitable.

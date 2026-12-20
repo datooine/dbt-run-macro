@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from dbt_run_macro.dependencies import namespace, resolve
+from dbt_run_macro.dependencies import namespace, parse_package, resolve
 
 
 class CacheTests(unittest.TestCase):
@@ -20,6 +20,7 @@ class CacheTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         self.entry = {"git": "https://example.test/repository.git", "revision": "fixed-sha"}
+        self.other = {"package": "owner/another_package", "version": "1.0.0"}
         self.versions = {"dbt": "2.0.20", "adapter": "bigquery"}
         self.counter = 0
 
@@ -29,97 +30,271 @@ class CacheTests(unittest.TestCase):
         project.mkdir()
         return project
 
-    def install(self, project, entry=None, transitive=None):
-        entry = self.entry if entry is None else entry
+    def local(self, name="local-source"):
+        source = self.root / name
+        source.mkdir()
+        (source / "dbt_project.yml").write_text(f"name: {name.replace('-', '_')}\n")
+        return {"local": str(source)}
+
+    def install(self, project, entries=None, names=None, transitive=None):
+        entries = [self.entry] if entries is None else entries
+        names = ["actual_namespace", "second_namespace"][:len(entries)] if names is None else names
 
         def deps(command):
             self.assertEqual(command, "deps")
-            package = project / "dbt_packages" / "actual_namespace"
-            package.mkdir(parents=True)
-            (package / "dbt_project.yml").write_text("name: actual_namespace\nversion: 1.0.0\n")
-            (package / "macro.sql").write_text("SELECT 1")
+            for name in set(names):
+                package = project / "dbt_packages" / name
+                package.mkdir(parents=True)
+                (package / "dbt_project.yml").write_text(f"name: {name}\nversion: 1.0.0\n")
+                (package / "macro.sql").write_text("SELECT 1")
             (project / "package-lock.yml").write_text(yaml.safe_dump({
-                "packages": [{**entry, "name": "actual_namespace"}, *(transitive or [])],
+                "packages": [
+                    *({**entry, "name": name} for entry, name in zip(entries, names)),
+                    *(transitive or []),
+                ],
             }))
         return Mock(side_effect=deps)
 
     def test_reuse_and_versions_are_part_of_cache_identity(self):
         first = self.project()
         installer = self.install(first)
-        self.assertEqual(resolve(first, self.entry, self.versions, installer, False), "actual_namespace")
+        self.assertEqual(
+            resolve(first, [self.entry], self.versions, installer, False), ["actual_namespace"],
+        )
         installer.assert_called_once()
         second = self.project()
         installer = Mock(side_effect=AssertionError("A cache hit must not run dbt deps"))
-        resolve(second, self.entry, self.versions, installer, False)
-        self.assertEqual((second / "dbt_packages" / "actual_namespace" / "macro.sql").read_text(), "SELECT 1")
+        resolve(second, [self.entry], self.versions, installer, False)
+        self.assertEqual(
+            (second / "dbt_packages" / "actual_namespace" / "macro.sql").read_text(), "SELECT 1",
+        )
         self.assertFalse((second / "dbt_packages").is_symlink())
+        for versions in (
+            {**self.versions, "dbt": "2.0.21"}, {**self.versions, "adapter": "another-adapter"},
+        ):
+            project = self.project()
+            installer = self.install(project)
+            resolve(project, [self.entry], versions, installer, False)
+            installer.assert_called_once()
+
+    def test_complete_source_set_is_cached_once_and_order_is_not_identity(self):
+        entries = [self.entry, self.other]
+        first = self.project()
+        installer = self.install(first, entries)
+        self.assertEqual(
+            resolve(first, entries, self.versions, installer, False),
+            ["actual_namespace", "second_namespace"],
+        )
+        installer.assert_called_once_with("deps")
+        second = self.project()
+        installer = Mock(side_effect=AssertionError("The complete set must be reused"))
+        self.assertEqual(
+            resolve(second, list(reversed(entries)), self.versions, installer, False),
+            ["second_namespace", "actual_namespace"],
+        )
+        self.assertEqual(len(list((self.cache / "index").glob("*.json"))), 1)
+        self.assertTrue((second / "dbt_packages" / "second_namespace" / "macro.sql").is_file())
+        (second / "dbt_packages" / "second_namespace" / "macro.sql").write_text("CHANGED")
         third = self.project()
-        installer = self.install(third)
-        resolve(third, self.entry, {**self.versions, "dbt": "2.0.21"}, installer, False)
-        installer.assert_called_once()
-        fourth = self.project()
-        installer = self.install(fourth)
-        resolve(fourth, self.entry, {**self.versions, "adapter": "another-adapter"}, installer, False)
-        installer.assert_called_once()
+        resolve(third, entries, self.versions, installer, False)
+        self.assertEqual(
+            (third / "dbt_packages" / "second_namespace" / "macro.sql").read_text(), "SELECT 1",
+        )
+
+    def test_adding_a_source_creates_a_new_complete_snapshot(self):
+        first = self.project()
+        resolve(first, [self.entry], self.versions, self.install(first), False)
+        second = self.project()
+        entries = [self.entry, self.other]
+        installer = self.install(second, entries)
+        resolve(second, entries, self.versions, installer, False)
+        installer.assert_called_once_with("deps")
+        self.assertEqual(len(list((self.cache / "index").glob("*.json"))), 2)
+
+    def test_repeated_declaration_preserves_requested_namespace_order(self):
+        project = self.project()
+        installer = self.install(project, [self.entry, self.other])
+        self.assertEqual(
+            resolve(project, [self.entry, self.other, self.entry.copy()], self.versions, installer, False),
+            ["actual_namespace", "second_namespace", "actual_namespace"],
+        )
+        installer.assert_called_once_with("deps")
+
+    def test_empty_dependencies_need_no_lock_installer_or_cache(self):
+        project = self.project()
+        installer = Mock(side_effect=AssertionError("No dependencies need no deps command"))
+        self.assertEqual(resolve(project, [], self.versions, installer, False), [])
+        installer.assert_not_called()
+        self.assertFalse((project / "package-lock.yml").exists())
+        self.assertFalse(self.cache.exists())
+
+    def test_conflicting_declarations_fail_before_installation(self):
+        for entries in (
+            [self.entry, {**self.entry, "revision": "different-sha"}],
+            [self.other, {**self.other, "version": "2.0.0"}],
+        ):
+            with self.subTest(entries=entries):
+                project = self.project()
+                installer = Mock()
+                with self.assertRaisesRegex(ValueError, "Conflicting declarations"):
+                    resolve(project, entries, self.versions, installer, False)
+                installer.assert_not_called()
+        self.assertFalse(self.cache.exists())
+
+    def test_distinct_sources_cannot_claim_the_same_namespace(self):
+        project = self.project()
+        entries = [self.entry, self.other]
+        installer = self.install(project, entries, ["same_namespace", "same_namespace"])
+        with self.assertRaisesRegex(RuntimeError, "same dbt namespace"):
+            resolve(project, entries, self.versions, installer, False)
+        installer.assert_called_once_with("deps")
+        self.assertEqual(list((self.cache / "index").iterdir()), [])
+        self.assertEqual(list((self.cache / "entries").iterdir()), [])
+
+    def test_git_subdirectories_are_distinct_sources(self):
+        project = self.project()
+        entries = [{**self.entry, "subdirectory": path} for path in ("first", "second")]
+        installer = self.install(project, entries)
+        self.assertEqual(
+            resolve(project, entries, self.versions, installer, False),
+            ["actual_namespace", "second_namespace"],
+        )
+        installer.assert_called_once_with("deps")
 
     def test_v2_relative_local_lock_paths_identify_the_requested_package(self):
         project = self.project()
-        entry = {"local": str(self.root / "local-source")}
-        installer = self.install(project, {"local": "../local-source"})
-        self.assertEqual(resolve(project, entry, self.versions, installer, False), "actual_namespace")
+        entry = self.local()
+        installer = self.install(project, [{"local": "../local-source"}])
+        self.assertEqual(
+            resolve(project, [entry], self.versions, installer, False), ["actual_namespace"],
+        )
         installer.assert_called_once()
         with self.assertRaisesRegex(RuntimeError, "requested package"):
             namespace(project, {"local": str(self.root / "different-source")})
 
+    def test_mixed_local_and_remote_sources_bypass_the_whole_cache(self):
+        entries = [self.entry, self.local()]
+        for _ in range(2):
+            project = self.project()
+            installer = self.install(project, entries)
+            self.assertEqual(
+                resolve(project, entries, self.versions, installer, False),
+                ["actual_namespace", "second_namespace"],
+            )
+            installer.assert_called_once_with("deps")
+        self.assertFalse(self.cache.exists())
+
     def test_corrupt_lock_snapshot_is_rebuilt(self):
         first = self.project()
-        resolve(first, self.entry, self.versions, self.install(first), False)
+        resolve(first, [self.entry], self.versions, self.install(first), False)
         index = next((self.cache / "index").glob("*.json"))
         snapshot = self.cache / "entries" / json.loads(index.read_text())["snapshot"]
         (snapshot / "package-lock.yml").write_text("corrupted")
         second = self.project()
         installer = self.install(second)
-        self.assertEqual(resolve(second, self.entry, self.versions, installer, False), "actual_namespace")
+        self.assertEqual(
+            resolve(second, [self.entry], self.versions, installer, False), ["actual_namespace"],
+        )
         installer.assert_called_once()
+
+    def test_old_single_dependency_cache_format_is_not_reused(self):
+        first = self.project()
+        with patch("dbt_run_macro.dependencies._resolve_cached") as cached:
+            cached.return_value = ["actual_namespace"]
+            resolve(first, [self.entry], self.versions, self.install(first), False)
+        # A previous-format index cannot match the new whole-set identity.
+        import hashlib
+        identity = json.dumps({"format": 1, "package": self.entry, "versions": self.versions}, sort_keys=True)
+        old_key = hashlib.sha256(identity.encode()).hexdigest()
+        (self.cache / "index").mkdir(parents=True)
+        (self.cache / "index" / f"{old_key}.json").write_text('{"snapshot":"old-format"}')
+        second = self.project()
+        installer = self.install(second)
+        resolve(second, [self.entry], self.versions, installer, False)
+        installer.assert_called_once()
+        self.assertEqual(len(list((self.cache / "index").glob("*.json"))), 2)
 
     def test_failed_resolution_publishes_no_cache_record(self):
         first = self.project()
         with self.assertRaisesRegex(RuntimeError, "dependency failed"):
-            resolve(first, self.entry, self.versions, Mock(side_effect=RuntimeError("dependency failed")), False)
+            resolve(
+                first, [self.entry], self.versions,
+                Mock(side_effect=RuntimeError("dependency failed")), False,
+            )
         self.assertEqual(list((self.cache / "index").iterdir()), [])
         self.assertEqual(list((self.cache / "entries").iterdir()), [])
         second = self.project()
-        self.assertEqual(resolve(second, self.entry, self.versions, self.install(second), False), "actual_namespace")
+        self.assertEqual(
+            resolve(second, [self.entry], self.versions, self.install(second), False),
+            ["actual_namespace"],
+        )
 
     def test_corrupt_package_metadata_is_rebuilt(self):
         first = self.project()
-        resolve(first, self.entry, self.versions, self.install(first), False)
+        resolve(first, [self.entry], self.versions, self.install(first), False)
         index = next((self.cache / "index").glob("*.json"))
         snapshot = self.cache / "entries" / json.loads(index.read_text())["snapshot"]
         (snapshot / "dbt_packages" / "actual_namespace" / "dbt_project.yml").write_text("null")
         second = self.project()
         installer = self.install(second)
-        self.assertEqual(resolve(second, self.entry, self.versions, installer, False), "actual_namespace")
+        self.assertEqual(
+            resolve(second, [self.entry], self.versions, installer, False), ["actual_namespace"],
+        )
         installer.assert_called_once()
 
-    def test_no_cache_and_local_dependencies_bypass_persistent_state(self):
-        for entry, no_cache, transitive in (
-            (self.entry, True, None), ({"local": "/local/source"}, False, None),
-            (self.entry, False, [{"local": "/local/transitive", "name": "transitive"}]),
+    def test_no_cache_and_transitive_local_dependencies_bypass_persistent_state(self):
+        for no_cache, transitive in (
+            (True, None), (False, [{"local": "/local/transitive", "name": "transitive"}]),
         ):
-            with self.subTest(entry=entry, no_cache=no_cache):
-                project = self.project()
-                installer = self.install(project, entry, transitive)
-                resolve(project, entry, self.versions, installer, no_cache)
-                installer.assert_called_once()
+            project = self.project()
+            installer = self.install(project, transitive=transitive)
+            resolve(project, [self.entry], self.versions, installer, no_cache)
+            installer.assert_called_once()
         self.assertEqual(list((self.cache / "index").iterdir()), [])
         self.assertEqual(list((self.cache / "entries").iterdir()), [])
 
-    def test_cache_write_failure_does_not_discard_successful_resolution(self):
+    def test_cache_write_failure_keeps_successful_multi_source_resolution(self):
         project = self.project()
-        installer = self.install(project)
+        entries = [self.entry, self.other]
+        installer = self.install(project, entries)
         with patch("dbt_run_macro.dependencies._copy_packages", side_effect=OSError("cache is full")):
-            self.assertEqual(resolve(project, self.entry, self.versions, installer, False), "actual_namespace")
+            self.assertEqual(
+                resolve(project, entries, self.versions, installer, False),
+                ["actual_namespace", "second_namespace"],
+            )
         installer.assert_called_once()
         self.assertEqual(list((self.cache / "index").iterdir()), [])
         self.assertEqual(list((self.cache / "entries").iterdir()), [])
+
+
+class PackageDeclarationTests(unittest.TestCase):
+    def test_dictionary_normalization_does_not_mutate_caller_values(self):
+        original = {"package": " owner/package ", "version": [" >=1.0 ", "<2.0"]}
+        normalized = parse_package(original)
+        self.assertEqual(normalized, {"package": "owner/package", "version": [">=1.0", "<2.0"]})
+        self.assertEqual(original, {"package": " owner/package ", "version": [" >=1.0 ", "<2.0"]})
+        self.assertIsNot(normalized["version"], original["version"])
+
+    def test_git_revision_and_optional_subdirectory_require_strings(self):
+        for key in ("revision", "subdirectory"):
+            for value in (None, True, 123, [], {}, "", "  "):
+                entry = {"git": "https://example.test/repository.git", "revision": "fixed-sha"}
+                entry[key] = value
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    parse_package(entry)
+
+    def test_package_versions_and_option_types_are_validated(self):
+        entries = [
+            {"package": "owner/package", "version": version}
+            for version in (None, True, 123, [], ["1", 2], [""])
+        ]
+        entries.extend([
+            {"package": "owner/package", "version": "1", "install_prerelease": "true"},
+            {"git": "url", "revision": "fixed", "warn-unpinned": 1},
+            {"tarball": "url", "name": True},
+            {"git": "url", "revision": "fixed", "unknown": "value"},
+            {"git": "url", "revision": "fixed", 1: "value"},
+        ])
+        for entry in entries:
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                parse_package(entry)

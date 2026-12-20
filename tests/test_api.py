@@ -8,14 +8,19 @@ from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from unittest.mock import patch
 
-from support import LOCAL
+from support import LOCAL_SOURCE, binding
 
-from dbt_run_macro import invoke
+import dbt_run_macro
+from dbt_run_macro import render
 from dbt_run_macro.adapters import runtime_versions
-from dbt_run_macro.api import _invoke
+from dbt_run_macro.api import _render
 
 
 class ApiTests(unittest.TestCase):
+    def test_public_api_exports_render(self):
+        self.assertIs(dbt_run_macro.render, render)
+        self.assertFalse(hasattr(dbt_run_macro, "invoke"))
+
     def test_worker_logs_are_diagnostics_and_workspace_is_removed(self):
         workspaces = []
 
@@ -23,8 +28,9 @@ class ApiTests(unittest.TestCase):
             workspace = kwargs["cwd"]
             workspaces.append(workspace)
             request = json.loads(Path(command[-2]).read_text())
-            self.assertEqual(request["args"], {"value": "example"})
-            self.assertEqual(request["template"], "SELECT {{ macro() }}")
+            self.assertEqual(request["context"], {"value": "example"})
+            self.assertEqual(request["macros"], [{"name": "named", "alias": "selected", "package": LOCAL_SOURCE}])
+            self.assertEqual(request["template"], "{{ selected(data.value) }}")
             self.assertEqual(kwargs["env"]["DBT_INTROSPECT"], "false")
             self.assertEqual(kwargs["env"]["DBT_DISABLE_VERSION_CHECK"], "true")
             Path(command[-1]).write_text(json.dumps({"sql": "SELECT 1\n"}))
@@ -32,7 +38,7 @@ class ApiTests(unittest.TestCase):
 
         diagnostics = io.StringIO()
         with patch("dbt_run_macro.api.subprocess.run", side_effect=worker), contextlib.redirect_stderr(diagnostics):
-            sql = invoke("named", LOCAL, "bigquery", args={"value": "example"}, template="SELECT {{ macro() }}")
+            sql = render("{{ selected(data.value) }}", [binding("named", alias="selected")], "bigquery", context={"value": "example"})
         self.assertEqual(sql, "SELECT 1\n")
         self.assertEqual(diagnostics.getvalue(), "dbt diagnostics\n")
         self.assertFalse(workspaces[0].exists())
@@ -49,7 +55,7 @@ class ApiTests(unittest.TestCase):
             for keep in (False, True):
                 diagnostics = io.StringIO()
                 with contextlib.redirect_stderr(diagnostics), self.assertRaisesRegex(RuntimeError, "compile failed"):
-                    _invoke("named", LOCAL, "bigquery", keep_project=keep)
+                    _render("{{ named() }}", [binding("named")], "bigquery", keep_project=keep)
                 self.assertEqual(workspaces[-1].exists(), keep)
                 if keep:
                     self.addCleanup(shutil.rmtree, workspaces[-1])
@@ -59,7 +65,7 @@ class ApiTests(unittest.TestCase):
         with patch("dbt_run_macro.api.subprocess.run", return_value=subprocess.CompletedProcess([], 9, "SELECT partial\n")):
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as output:
                 with self.assertRaisesRegex(RuntimeError, "without a valid result"):
-                    invoke("named", LOCAL, "bigquery")
+                    render("{{ named() }}", [binding("named")], "bigquery")
             self.assertEqual(output.getvalue(), "")
 
     def test_missing_dbt_has_actionable_error(self):

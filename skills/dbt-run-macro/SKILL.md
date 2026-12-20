@@ -1,49 +1,54 @@
 ---
 name: dbt-run-macro
-description: Render SQL-generating dbt package macros into SQL using the dbt-run-macro Python distribution and dbt-run-macro CLI, including native Relations, CTE inputs, and templates for fragments. Use for macro compilation outside a maintained dbt project; warehouse execution and operational macros are unsupported.
+description: Render complete SQL/Jinja templates using callable dbt package macros through the dbt-run-macro Python render API or file-based CLI, including repeated calls, multiple packages, JSON context, native Relations, and explicit CTE composition. Warehouse execution and catalog-dependent macros are unsupported.
 ---
 
-Use `dbt-run-macro` to return compiled SQL from a known dbt package macro. It exposes
-one Python function and one CLI, installed from the `dbt-run-macro` PyPI
-distribution. The Python import is `dbt_run_macro`. BigQuery is the supported
-adapter. The tool uses the full `dbt` v2 engine (`>=2.0.20,<2.1`); dbt Core 1.x
-and `dbt-oss` are unsupported. Migrate from another dbt engine by installing into
-a clean virtual environment; mixed engine installations share namespace files
-and are rejected.
+Use `dbt-run-macro` to compile a complete SQL template with declared package
+macros. Import `render` from `dbt_run_macro`, or use the `dbt-run-macro` CLI.
+BigQuery and the full `dbt` v2 engine (`>=2.0.20,<2.1`) are supported. Install
+into a clean environment when migrating from another dbt engine; mixed
+`dbt-core`/`dbt-oss` installations share namespace files and are rejected.
 
-Inspect the macro's source or package documentation to identify its named
-arguments, defaults, SQL shape, and adapter requirements. Choose a reproducible
-package reference using dbt's source semantics. Confirm that the selected
-package and its transitive dependencies support dbt v2; a dbt Core 1.x-compatible
-package may require a newer release. Check `require-dbt-version` and dbt Hub's
-v2 compatibility information. Macro discovery and signature inference are not
-features of the tool; do not invent package names or arguments.
+Inspect macro source or documentation for its name, signature, SQL shape, and
+adapter requirements. A binding contains `name`, `package`, and an optional
+`alias` defaulting to `name`. Call the alias with arguments directly in Jinja;
+several bindings and repeated calls can share one template. Repeated package
+sources are resolved together once. Do not invent macro names or signatures.
 
-- Read [CLI and Python usage](references/cli.md) for installation, dependency
-  declarations, output handling, and troubleshooting controls.
-- Read [Relations and CTEs](references/relations-and-ctes.md) when supplying a table
-  or a SQL query as input. A CTE name is a string, not a native dbt Relation.
-- Read [Templates](references/templates.md) when the macro returns an expression,
-  predicate, column list, or another fragment rather than a complete query.
+- Read [CLI and Python](references/cli.md) for the API, JSON files, package
+  declarations, output contracts, and troubleshooting controls.
+- Read [Templates](references/templates.md) for callable aliases, `data` context,
+  native Jinja composition, and complete SQL layout.
+- Read [Relations and CTEs](references/relations-and-ctes.md) for static context
+  descriptors. A `$cte` value becomes an identifier string, not a Relation.
 
-Prefer a macro that generates SQL without requesting warehouse metadata. Macros
-using `run_query`, catalog introspection, or operational side effects cannot be
-rendered by this tool. Report the underlying dbt error and inspect the macro
-before attributing an ambiguous adapter failure to warehouse access.
+Python `render(template, macros, adapter, context=...)` accepts template source
+text. The CLI accepts a template file path, `--adapter`, `--macros` pointing
+to a JSON binding array, and optional `--context` pointing to a JSON object.
+Context is available only under `data`; it does not replace dbt globals.
 
-The generated wrapper and its reachable macro dependencies receive a
-conservative compatibility check. Catalog method references and dynamic adapter
-method lookup are rejected even in conditional branches that would not execute.
-Calls to methods with catalog names are rejected on any object, including
-helper arguments. Package macro functions with the same names remain allowed
-when they only generate SQL. Unrelated macros elsewhere in the package do not
-prevent rendering.
+Every render uses a full template. Put expressions in a `SELECT`, place complete
+queries where they belong, and write `WITH`, commas, and result composition
+explicitly. When context contains `$cte` descriptors, call `input_ctes()` to
+place their definitions. The tool does not add a query wrapper. An empty binding
+list can render plain SQL/Jinja.
 
-Preserve the requested outcome: return or save the generated SQL as requested.
-Compilation does not validate SQL against the warehouse and does not authorize
-executing it. Dependency installation may need network access; use cached or
-fully local dependencies for offline rendering. The supported render path was
-validated on Linux with native network access blocked and a fresh
-`XDG_CACHE_HOME`, without a driver download. Compilation of supported macros
-needs no warehouse credentials. Templates and input SQL are trusted
-code-generation inputs, not a SQL sandbox.
+Use v2-compatible package revisions and transitive dependencies. Hub shorthand
+means Hub, not GitHub; non-Hub repositories use a native Git source object with
+`git`, `revision`, and optional `subdirectory`. Namespace selection follows the
+installed project's metadata. Private SSH repositories need external Git/SSH
+authentication; warehouse credentials are not required for supported macros.
+
+Prefer macros that generate SQL from supplied arguments. `run_query`, catalog
+introspection, warehouse-dependent methods, and operational side effects are
+unsupported. A conservative check of the template and reachable macro bodies
+rejects known catalog methods and dynamic adapter lookup, including inactive
+branches and object method calls through helpers. Unrelated macros elsewhere
+in a package do not prevent rendering. Inspect the underlying dbt diagnostic
+before attributing an ambiguous failure to warehouse access.
+
+Return or save generated SQL as requested. Successful stdout contains only SQL;
+diagnostics go to stderr and failures emit no partial SQL. Dependency downloads
+may require network access; cached or local inputs permit offline dependency
+resolution. Templates and package code are trusted inputs, not an execution
+sandbox. Compilation does not authorize or perform warehouse execution.
