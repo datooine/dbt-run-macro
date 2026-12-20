@@ -18,6 +18,59 @@ application controls when and where the SQL runs.
 python -m pip install dbt-run-macro
 ```
 
+## Two use cases, backed by smoke tests
+
+Start with the runnable [examples](examples/README.md). The
+[smoke tests](tests/smoke/test_examples.py) exercise these exact Python and CLI
+scripts against the public package `dbt-labs/dbt_utils@1.4.1` with BigQuery.
+Both demos use inline data, print compiled SQL to stdout, and send diagnostics
+to stderr. They do not execute SQL or require warehouse credentials. Initial
+package downloads may need network access.
+
+The commands below assume a repository checkout. From its root, run
+`uv sync --locked` once, then try either invocation form.
+
+### Generate surrogate keys: an expression in a custom template
+
+`dbt_utils.generate_surrogate_key` creates a key from `customer_id` and `order_id`.
+It returns a SQL expression, so the [demo template](examples/generate_surrogate_key.sql)
+places `{{ macro() }}` inside a complete `SELECT` with inline orders.
+
+Run the [Python API demo](examples/generate_surrogate_key.py) or the
+[CLI script](examples/generate_surrogate_key.sh):
+
+```sh
+uv run --locked python examples/generate_surrogate_key.py > surrogate_keys.sql
+uv run --locked sh examples/generate_surrogate_key.sh > surrogate_keys_cli.sql
+```
+
+### Deduplicate customer updates: a complete query with CTE input
+
+`dbt_utils.deduplicate` generates a complete query that keeps the latest update
+for each customer. A `$cte` argument supplies the inline rows; `dbt-run-macro`
+creates the input CTE and wraps the result automatically. No custom template
+is needed.
+
+Run the [Python API demo](examples/deduplicate.py) or the
+[CLI script](examples/deduplicate.sh):
+
+```sh
+uv run --locked python examples/deduplicate.py > deduplicated.sql
+uv run --locked sh examples/deduplicate.sh > deduplicated_cli.sql
+```
+
+The smoke tests run all four scripts from outside the checkout, check their
+generated SQL, and compare the Python and CLI outputs. Run them with:
+
+```sh
+uv run --locked python -m unittest discover -s tests/smoke -v
+```
+
+The tests warm the package cache online, then render with native networking
+blocked on Linux. They run in a separate CI job from the offline fixture suite.
+
+## Requirements
+
 Requires Python 3.11+ and the full `dbt` v2 distribution (`>=2.0.20,<2.1`),
 installed as a dependency. This tool uses only the v2 engine; dbt Core 1.x and
 `dbt-oss` are not supported. BigQuery is the supported adapter, included with
@@ -93,22 +146,6 @@ Python `template` is **source text**. CLI `--template` is a **file path**. Omitt
 arguments become an empty named-argument object, allowing macro defaults.
 Invalid inputs raise `ValueError`; dependency and compilation failures raise
 `RuntimeError`. Diagnostics are written to stderr, including from Python.
-
-## Runnable demos
-
-The [examples](examples/README.md) use the real public package
-`dbt-labs/dbt_utils@1.4.1` with BigQuery and inline input data. Each has a Python
-API script and a shell script that invokes the CLI:
-
-| Demo | Python | CLI | SQL composition |
-| --- | --- | --- | --- |
-| Generate surrogate keys | [Python script](examples/generate_surrogate_key.py) | [Shell script](examples/generate_surrogate_key.sh) | Expression macro in a [custom template](examples/generate_surrogate_key.sql) |
-| Deduplicate customer updates | [Python script](examples/deduplicate.py) | [Shell script](examples/deduplicate.sh) | Complete-query macro with a `$cte` input and automatic CTE wrapping |
-
-Both demos print compiled SQL without executing it or requiring warehouse
-credentials. Initial package downloads may need network access. See the
-[example instructions](examples/README.md) for runnable commands, SQL redirection,
-and the separate real-package smoke tests.
 
 ## Package sources
 
@@ -306,6 +343,16 @@ uv run --locked python -m unittest discover -s tests -v
 uv build --no-sources
 uv run --locked python scripts/benchmark.py
 ```
+
+Run the [real-package demo smoke tests](tests/smoke/test_examples.py) separately:
+
+```sh
+uv run --locked python -m unittest discover -s tests/smoke -v
+```
+
+These checks execute the Python and CLI examples with `dbt-utils` and may need
+network access to resolve dependencies before offline rendering. Default test
+discovery in `tests` runs only the local fixture suite.
 
 `uv.lock` is versioned. CI tests Python 3.11–3.13 on Linux and Python 3.12 on
 Windows/macOS. Integration tests use the tiny v2-compatible local fixture package
