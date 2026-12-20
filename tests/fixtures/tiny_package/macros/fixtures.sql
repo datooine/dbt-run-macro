@@ -53,3 +53,36 @@ SELECT 1
 {% set columns = adapter.get_columns_in_relation(relation) %}
 SELECT 1
 {% endmacro %}
+
+{% macro warehouse_via_helper(relation) %}
+{{ return(fixture_macros.warehouse_catalog(relation)) }}
+{% endmacro %}
+
+{% macro warehouse_via_alias(relation) %}
+{% set warehouse = adapter %}
+{% set columns = warehouse.get_columns_in_relation(relation) %}
+SELECT 1
+{% endmacro %}
+
+{% macro warehouse_via_dispatch(relation) %}
+{{ return(adapter.dispatch('warehouse_columns', 'fixture_macros')(relation)) }}
+{% endmacro %}
+{% macro default__warehouse_columns(relation) %}SELECT 1{% endmacro %}
+{% macro bigquery__warehouse_columns(relation) %}
+{% set columns = adapter.get_columns_in_relation(relation) %}
+SELECT 1
+{% endmacro %}
+
+{% test supplied(model) %}
+SELECT 1 FROM {{ model }}
+{% endtest %}
+
+{% macro warehouse_via_parameter(relation) %}
+{{ return(fixture_macros.catalog_from_parameter(adapter, relation)) }}
+{% endmacro %}
+{% macro catalog_from_parameter(a, relation) %}
+{% set columns = a.get_columns_in_relation(relation) %}
+SELECT 1
+{% endmacro %}
+
+{% macro get_relation() %}SELECT 42 AS supplied_relation{% endmacro %}

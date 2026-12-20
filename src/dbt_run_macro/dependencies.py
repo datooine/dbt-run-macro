@@ -60,9 +60,18 @@ def namespace(project: Path, entry: dict) -> str:
     ):
         raise RuntimeError("Invalid dbt dependency lock file")
     source = next(key for key in SOURCES if key in entry)
+
+    def same_source(item):
+        value = item.get(source)
+        if source == "local" and isinstance(value, str):
+            # v2 writes local paths relative to the generated project's directory,
+            # even when packages.yml supplied an absolute source path.
+            return (project / value).resolve() == Path(entry[source]).resolve()
+        return value == entry[source]
+
     matches = [
         item for item in lock["packages"]
-        if item.get(source) == entry[source]
+        if same_source(item)
         and item.get("subdirectory") == entry.get("subdirectory")
     ]
     if len(matches) != 1:

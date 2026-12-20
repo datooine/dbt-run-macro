@@ -4,12 +4,22 @@ Render SQL-generating dbt package macros from Python or the command line, withou
 maintaining a dbt project or configuring warehouse credentials.
 
 ```sh
-python -m pip install 'dbt-run-macro[bigquery]'
+python -m pip install dbt-run-macro
 ```
 
-Requires Python 3.11+. Version 0.1 supports dbt Core 1.10 and dbt-bigquery 1.10.
+Requires Python 3.11+ and the full `dbt` v2 distribution (`>=2.0.20,<2.1`),
+installed as a dependency. This tool uses only the v2 engine; dbt Core 1.x and
+`dbt-oss` are not supported. BigQuery is the supported adapter, included with
+`dbt`; a separate `dbt-bigquery` Python package is not required. The former
+`dbt-run-macro[bigquery]` installation remains valid as a compatibility alias.
 The PyPI distribution is `dbt-run-macro`. It installs the `dbt-run-macro` command;
 the Python import is `dbt_run_macro`.
+
+Use a clean virtual environment when migrating from dbt Core 1.x or `dbt-oss`.
+Those distributions share Python namespace files with `dbt`; installing multiple
+engines into one environment is unsupported and rejected by the tool. Install
+`dbt-run-macro` in a newly created environment instead of upgrading over an
+existing engine installation.
 
 ## Use the CLI
 
@@ -27,7 +37,7 @@ FROM raw.orders
 ```
 
 ```sh
-dbt-run-macro generate_surrogate_key dbt-labs/dbt_utils@1.3.0 bigquery \
+dbt-run-macro generate_surrogate_key dbt-labs/dbt_utils@1.4.1 bigquery \
   --args '{"field_list":["customer_id","order_id"]}' \
   --template surrogate.sql > orders.sql
 ```
@@ -48,7 +58,7 @@ from dbt_run_macro import invoke
 
 sql = invoke(
     "generate_surrogate_key",
-    "dbt-labs/dbt_utils@1.3.0",
+    "dbt-labs/dbt_utils@1.4.1",
     "bigquery",
     args={"field_list": ["customer_id", "order_id"]},
     template="SELECT {{ macro() }} AS surrogate_key FROM raw.orders",
@@ -81,7 +91,7 @@ string, using the same fields as `packages.yml`:
 
 | Source | Package argument |
 | --- | --- |
-| dbt Hub | `'{"package":"dbt-labs/dbt_utils","version":"1.3.0"}'` |
+| dbt Hub | `'{"package":"dbt-labs/dbt_utils","version":"1.4.1"}'` |
 | Git | `'{"git":"https://github.com/owner/repo.git","revision":"v1.0.0"}'` |
 | Git subdirectory | `'{"git":"https://github.com/owner/repo.git","revision":"COMMIT_SHA","subdirectory":"dbt"}'` |
 | Local project | `'{"local":"/path/to/dbt-package"}'` |
@@ -100,11 +110,22 @@ which may differ from its repository or Hub name. The macro name must be an
 unqualified identifier. Standard dbt dependency documentation is available at
 [dbt packages](https://docs.getdbt.com/docs/build/packages).
 
+The selected package and all transitive dependencies must support dbt v2.
+Check their `require-dbt-version` declarations, v2 compatibility badges on
+[dbt Hub](https://hub.getdbt.com/), and the macro's implementation. A package
+that worked with dbt Core 1.x may need an updated release, even when its selected
+macro only generates SQL. See dbt's [v2 package compatibility
+guidance](https://docs.getdbt.com/docs/build/packages#dbt-v2-package-compatibility).
+The examples use the [v2-compatible dbt-utils
+1.4.1 release](https://hub.getdbt.com/dbt-labs/dbt_utils/).
+
 ## Relations and CTE inputs
 
-Arguments accept JSON-compatible strings, booleans, finite numbers, arrays,
-objects, and nulls. Two singleton object forms receive special treatment,
-including when nested inside ordinary lists or dictionaries.
+Arguments accept JSON-compatible strings, booleans, numbers, arrays, objects,
+and nulls. Integers must be between `-2**63` and `2**64 - 1`; values outside this
+range are rejected to avoid silent precision loss in the native engine.
+Floating-point values must be finite. Two singleton object forms receive special
+treatment, including when nested inside ordinary lists or dictionaries.
 
 ### Native Relation
 
@@ -189,29 +210,42 @@ expression, predicate, column list, or complete query.
 ## Offline behavior and limitations
 
 Each invocation creates an isolated disposable project, installs/restores its
-dependencies, generates `models/__invoke.sql`, and invokes dbt compilation in a
-separate Python process. It never runs or materializes the generated model.
+dependencies, generates `models/__invoke.sql`, and invokes the full `dbt` v2
+engine in a separate worker process. It never runs or materializes the generated
+model. This is v2 compilation, with v2's macro and package compatibility rules.
 
-Pure SQL-generating macros compile with a dummy BigQuery `oauth-secrets` profile,
-without valid credentials or credential discovery. Tests block network access
-and Google default-credential lookup and cover native Relations, CTEs, and
-adapter dispatch. dbt introspection, initial relation-cache population, partial
-parsing, and anonymous telemetry are disabled. An `oauth` profile would trigger
-credential discovery, so the generated profile deliberately does not use it.
+Supported pure SQL-generating macros need no warehouse credentials. The
+generated BigQuery profile uses dummy values. Compilation disables warehouse
+introspection and SQL static analysis; it renders Jinja without validating the
+result against BigQuery.
 
-**Dependency downloads can require network access.** A warm dependency cache or a
-fully local dependency tree permits offline use. `--dry-run` still resolves
-dependencies; it prints generated files to stderr without compiling or verifying
-that the selected macro exists.
+**Dependency downloads can require network access.** A warm dependency cache or
+a fully local dependency tree supplies package inputs for offline rendering.
+Linux validation with dbt 2.0.20 rendered a native Relation using a fresh
+`XDG_CACHE_HOME` while native IPv4/IPv6 socket creation was blocked; this render
+path did not require a separate driver download. Upstream dbt modes that
+initialize warehouse connections may download drivers on first use.
+`--dry-run` still resolves dependencies; it prints generated files to stderr
+without compiling or verifying that the selected macro exists.
 
 Macros using `run_query`, catalog introspection, warehouse-dependent adapter
 methods, or operational side effects are unsupported. dbt's underlying failure is
 reported; an adapter error alone is not proof that the macro queried a warehouse.
 Packages requiring additional project configuration or undeclared resources can
 also fail with their dbt errors. Successful compilation does not validate SQL
-against BigQuery. Arbitrary third-party macro code is not sandboxed.
+against BigQuery.
 
-BigQuery is the only adapter supported in v0.1. Adapter profiles and identifier
+A conservative compatibility check examines the generated wrapper and its
+reachable macro dependencies before returning SQL. It rejects catalog method
+references, such as `adapter.get_columns_in_relation`, and dynamic adapter method
+lookup, including in conditional branches that would not execute. Calls to
+methods with catalog names are rejected on any object, including helper
+arguments. Package macro functions with the same names remain allowed when
+their implementations only generate SQL. Unrelated macros elsewhere in the
+package are not checked. This rejects known catalog access that dbt v2 may
+otherwise render using placeholder metadata. Macro execution is not sandboxed.
+
+BigQuery is the only supported adapter. Adapter profiles and identifier
 parsers live behind an internal registry to allow future adapters without
 changing `invoke()`. Other adapters require their own offline validation before
 being enabled. No database credentials are read from your dbt profiles.
@@ -220,8 +254,9 @@ being enabled. No database credentials are read from your dbt profiles.
 
 - Dependency snapshots live in the platform's user cache directory for `dbt-run-macro`.
   Set `DBT_RUN_MACRO_CACHE_DIR` to choose a different cache directory.
-- Cache identity includes the dependency declaration, dbt Core/adapter versions,
-  and resolved dependency lock state. Macro arguments and templates do not affect it.
+- Cache identity includes the dependency declaration, dbt v2 engine version,
+  selected adapter, and resolved dependency lock state. Macro arguments and
+  templates do not affect it.
 - Process locks and atomic publication protect concurrent calls. Models, profiles,
   and compiled artifacts are always invocation-specific.
 - Mutable local dependencies, including transitive local dependencies, bypass the
@@ -238,40 +273,48 @@ or a fragment, and whether it requires a warehouse. The bundled
 ## Development and validation
 
 ```sh
-uv sync --locked --extra bigquery
-uv run --locked --extra bigquery ruff check .
-uv run --locked --extra bigquery python -m unittest discover -s tests -v
+uv sync --locked
+uv run --locked ruff check .
+uv run --locked python -m unittest discover -s tests -v
 uv build --no-sources
-uv run --locked --extra bigquery python scripts/benchmark.py
+uv run --locked python scripts/benchmark.py
 ```
 
 `uv.lock` is versioned. CI tests Python 3.11–3.13 on Linux and Python 3.12 on
-Windows/macOS. Offline integration tests use the tiny local fixture package and
-a temporary Git repository, with no warehouse credentials or remote package
-downloads. `scripts/benchmark.py` measures a cold dependency resolution and warm
-invocations separately, including subprocess startup, using a local Git fixture.
-It sets no performance threshold. Use `--package` to measure another standard
-package reference.
+Windows/macOS. Integration tests use the tiny v2-compatible local fixture package
+and a temporary Git repository, with no warehouse credentials or remote package
+downloads. On Linux, a test-only native guard blocks IPv4/IPv6 socket creation
+by dbt and its subprocesses. Other platforms use Python socket interception;
+native offline behavior has not been established there by this guard.
 
-Local validation on 2026-11-01 covered all 38 test cases on Linux with Python
-3.11.13, 3.12.3, and 3.13.7. The built wheel and source distribution were also
-installed into a separate environment and exercised outside the checkout.
-Windows/macOS execution is configured in CI and has not been verified locally.
+Local validation on 2026-12-20 passed on Linux with Python 3.11.13, 3.12.3, and
+3.13.7 using dbt 2.0.20. The README's dbt-utils 1.4.1 examples were also exercised
+through Python and the CLI, including SQL-only stdout from outside the checkout.
+Wheel and source distributions were installed and exercised in clean
+environments. Windows/macOS execution is configured in CI and has not been
+verified locally.
 
-A local Python 3.12.3 benchmark with dbt Core 1.10.23 and dbt-bigquery 1.10.3,
-using the temporary Git fixture, measured:
+`scripts/benchmark.py` measures fresh dependency resolution and warm invocations
+separately, including subprocess startup, using a local Git fixture. It sets no
+performance threshold. Use `--package` to measure another standard package
+reference. The cache reuses dependencies, not an initialized engine or parsed
+project. Results vary with machine load and dependency versions; the local Git
+fixture excludes remote package download latency.
+
+A local benchmark on 2026-12-20 with Linux x86_64, Python 3.12.3, dbt 2.0.20,
+and the temporary Git fixture measured:
 
 | Invocation | Seconds |
 | --- | ---: |
-| Cold dependency resolution and compile | 15.58 |
-| First warm invocation | 11.22 |
-| Second warm invocation | 9.60 |
-| Warm median | 10.41 |
+| Cold dependency resolution and compile | 0.75 |
+| First warm invocation | 1.10 |
+| Second warm invocation | 0.82 |
+| Third warm invocation | 0.65 |
+| Warm median | 0.82 |
 
-These measurements include a fresh dbt subprocess for every call. The cache
-reuses dependencies, not an initialized adapter or parsed project. Results vary
-with machine load and dependency versions; remote download latency is excluded
-by the local Git fixture.
+Each call starts a fresh worker. A warm dependency cache does not guarantee that
+an individual invocation is faster; these observations are not a performance
+threshold.
 
 The source distribution includes the fixture, tests, scripts, and Agent Skills
 documentation. The wheel contains the Python library and command.

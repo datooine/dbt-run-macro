@@ -51,9 +51,11 @@ def _invoke(
         # Source imports and installed imports must execute the same copy of this package.
         source_root = str(Path(__file__).resolve().parent.parent)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [source_root, env.get("PYTHONPATH")]))
+        env.pop("DBT_USE_COLORS", None)
+        env.pop("FORCE_COLOR", None)
         env.update(
-            DBT_SEND_ANONYMOUS_USAGE_STATS="false", DBT_USE_COLORS="false",
-            DBT_DOWNLOADS_DIR=str(workspace / ".downloads"),
+            DBT_SEND_ANONYMOUS_USAGE_STATS="false", NO_COLOR="1",
+            DBT_DISABLE_VERSION_CHECK="true", DBT_INTROSPECT="false",
             PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
         )
         try:

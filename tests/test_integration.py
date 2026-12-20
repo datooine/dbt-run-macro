@@ -102,6 +102,25 @@ class IntegrationTests(unittest.TestCase):
         sql, _ = self.render("json_values", args={"data": values})
         self.assertEqual(json.loads(sql), values)
 
+    def test_integer_boundaries_round_trip_without_float_conversion(self):
+        values = {
+            "minimum": -(2**63), "signed_maximum": 2**63 - 1,
+            "unsigned_minimum": 2**63, "maximum": 2**64 - 1, "booleans": [True, False],
+        }
+        sql, _ = self.render("json_values", args={"data": values})
+        payload = json.loads(sql)
+        self.assertEqual(payload, values)
+        for name in ("minimum", "signed_maximum", "unsigned_minimum", "maximum"):
+            self.assertIs(type(payload[name]), int)
+        self.assertIs(payload["booleans"][0], True)
+        self.assertIs(payload["booleans"][1], False)
+
+    def test_cli_integer_overflow_is_a_validation_error_without_sql(self):
+        result = self.cli("json_values", "--args", json.dumps({"data": {"value": 2**64}}))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("args.data.value", result.stderr)
+
     def test_no_arguments_defaults_and_dispatch(self):
         sql, _ = self.render("no_args")
         self.assertEqual(sql.strip(), "SELECT 42 AS answer")
@@ -109,6 +128,16 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn('"default" AS value, TRUE AS enabled', sql)
         sql, _ = self.render("dispatched", args={"relation": {"$relation": "p.s.t"}})
         self.assertIn("'bigquery' AS flavor FROM `p`.`s`.`t`", sql)
+
+    def test_generic_test_macro_renders_sql_from_a_native_relation(self):
+        sql, _ = self.render("test_supplied", args={"model": {"$relation": "p.s.t"}})
+        self.assertEqual(sql.strip(), "SELECT 1 FROM `p`.`s`.`t`")
+
+    def test_pure_package_macro_can_share_a_catalog_method_name(self):
+        sql, _ = self.render("get_relation")
+        self.assertEqual(sql.strip(), "SELECT 42 AS supplied_relation")
+        sql, _ = self.render("no_args", template="{{ macro() }};\n{{ fixture_macros.get_relation() }}")
+        self.assertEqual(sql.strip(), "SELECT 42 AS answer;\nSELECT 42 AS supplied_relation")
 
     def test_cli_output_and_error_contract(self):
         success = self.cli("noisy")
@@ -145,6 +174,53 @@ class IntegrationTests(unittest.TestCase):
             with self.subTest(macro=macro), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(RuntimeError, "unsupported"):
                     invoke(macro, LOCAL, "bigquery", args=args)
+
+    def test_catalog_access_through_helpers_dispatch_and_aliases_fails(self):
+        cases = (
+            ("warehouse_via_helper", "warehouse_catalog"),
+            ("warehouse_via_parameter", "catalog_from_parameter"),
+            ("warehouse_via_dispatch", "bigquery__warehouse_columns"),
+            ("warehouse_via_alias", "warehouse_via_alias"),
+        )
+        for macro, origin in cases:
+            with self.subTest(macro=macro), contextlib.redirect_stderr(io.StringIO()):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    with self.assertRaisesRegex(RuntimeError, f"{origin} uses adapter.get_columns_in_relation"):
+                        invoke(macro, LOCAL, "bigquery", args={"relation": {"$relation": "p.s.t"}})
+                self.assertEqual(output.getvalue(), "")
+
+    def test_catalog_access_in_the_template_fails(self):
+        template = (
+            "{% set relation = api.Relation.create(database='p', schema='s', identifier='t') %}"
+            "{% set ignored = adapter.get_columns_in_relation(relation) %}"
+            "{{ macro() }}"
+        )
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError, r"model\..*__invoke uses adapter.get_columns_in_relation"):
+                invoke("no_args", LOCAL, "bigquery", template=template)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_cli_catalog_failure_does_not_emit_compiled_sql(self):
+        result = self.cli("warehouse_catalog", "--args", '{"relation":{"$relation":"p.s.t"}}')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("catalog introspection are unsupported", result.stderr)
+        self.assertIn("warehouse_catalog", result.stderr)
+
+    def test_catalog_names_in_data_comments_and_raw_blocks_remain_data(self):
+        values = {"get_relation": "adapter.get_columns_in_relation", "jinja": "{{ adapter.get_relation() }}"}
+        sql, _ = self.render("json_values", args={"data": values})
+        self.assertEqual(json.loads(sql), values)
+        template = (
+            "{# {{ adapter.get_relation() }} #}"
+            "{% raw %}-- {{ adapter.get_columns_in_relation(relation) }}\n{% endraw %}"
+            "{% set supplied = {'get_relation': 'supplied value'} %}"
+            "{{ macro() }}\n-- {{ supplied.get_relation }}"
+        )
+        sql, _ = self.render("no_args", template=template)
+        self.assertIn("SELECT 42 AS answer", sql)
+        self.assertIn("-- {{ adapter.get_columns_in_relation(relation) }}", sql)
+        self.assertIn("-- supplied value", sql)
 
     def test_cache_reuse_is_independent_of_arguments_and_no_cache_resolves_fresh(self):
         with patch.dict(os.environ, {"DBT_RUN_MACRO_CACHE_DIR": str(self.root / "reuse-cache")}):

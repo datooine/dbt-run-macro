@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from dbt_run_macro.dependencies import resolve
+from dbt_run_macro.dependencies import namespace, resolve
 
 
 class CacheTests(unittest.TestCase):
@@ -20,7 +20,7 @@ class CacheTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         self.entry = {"git": "https://example.test/repository.git", "revision": "fixed-sha"}
-        self.versions = {"dbt-core": "1.10.23", "dbt-bigquery": "1.10.3"}
+        self.versions = {"dbt": "2.0.20", "adapter": "bigquery"}
         self.counter = 0
 
     def project(self):
@@ -55,8 +55,21 @@ class CacheTests(unittest.TestCase):
         self.assertFalse((second / "dbt_packages").is_symlink())
         third = self.project()
         installer = self.install(third)
-        resolve(third, self.entry, {**self.versions, "dbt-core": "1.10.22"}, installer, False)
+        resolve(third, self.entry, {**self.versions, "dbt": "2.0.21"}, installer, False)
         installer.assert_called_once()
+        fourth = self.project()
+        installer = self.install(fourth)
+        resolve(fourth, self.entry, {**self.versions, "adapter": "another-adapter"}, installer, False)
+        installer.assert_called_once()
+
+    def test_v2_relative_local_lock_paths_identify_the_requested_package(self):
+        project = self.project()
+        entry = {"local": str(self.root / "local-source")}
+        installer = self.install(project, {"local": "../local-source"})
+        self.assertEqual(resolve(project, entry, self.versions, installer, False), "actual_namespace")
+        installer.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "requested package"):
+            namespace(project, {"local": str(self.root / "different-source")})
 
     def test_corrupt_lock_snapshot_is_rebuilt(self):
         first = self.project()

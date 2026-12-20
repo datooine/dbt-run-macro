@@ -56,6 +56,22 @@ class InputTests(unittest.TestCase):
             with self.subTest(value=repr(value)), self.assertRaises(ValueError):
                 validate("macro", "bigquery", value, None)
 
+    def test_native_integer_boundaries_and_booleans_are_valid(self):
+        values = {"data": [-(2**63), 2**63 - 1, 2**63, 2**64 - 1, True, False]}
+        self.assertIs(validate("json_values", "bigquery", values, None), values)
+
+    def test_integer_overflow_is_rejected_with_its_recursive_argument_path(self):
+        cases = (
+            ({"value": 2**64}, "args.value"),
+            ({"data": [None, {"value": -(2**63) - 1}]}, "args.data[1].value"),
+            ({"data": {"rows": [{"value": 10**30}]}}, "args.data.rows[0].value"),
+        )
+        for arguments, path in cases:
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError) as error:
+                    validate("json_values", "bigquery", arguments, None)
+                self.assertIn(path, str(error.exception))
+
     def test_invalid_names_adapters_templates(self):
         for value in ("pkg.macro", "macro()", "macro;", "", None):
             with self.subTest(value=value), self.assertRaises(ValueError):

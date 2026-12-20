@@ -2,10 +2,12 @@
 
 import re
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distribution, version
 from typing import Callable
 
-from packaging.version import Version
+from packaging.specifiers import SpecifierSet
+
+DBT_VERSIONS = SpecifierSet(">=2.0.20,<2.1")
 
 
 def bigquery_relation(value: str) -> tuple[str, str, str]:
@@ -29,18 +31,16 @@ def bigquery_relation(value: str) -> tuple[str, str, str]:
 
 @dataclass(frozen=True)
 class Adapter:
-    distribution: str
     output: dict
     relation: Callable[[str], tuple[str, str, str]]
 
 
 ADAPTERS = {
     "bigquery": Adapter(
-        distribution="dbt-bigquery",
         output={
             "type": "bigquery",
-            # oauth triggers ADC discovery during adapter initialization, even for compile.
-            # oauth-secrets constructs a local credential object with this dummy token.
+            # Explicit dummy credentials keep compilation independent of caller ADC.
+            # --no-introspect prevents the v2 engine from using them for queries.
             "method": "oauth-secrets",
             "project": "dbt-run-macro-offline",
             "dataset": "dbt_run_macro_offline",
@@ -59,19 +59,28 @@ def get_adapter(name: str) -> Adapter:
 
 
 def runtime_versions(name: str) -> dict[str, str]:
-    adapter = get_adapter(name)
-    versions = {}
-    for distribution in ("dbt-core", adapter.distribution):
+    get_adapter(name)
+    try:
+        installed = version("dbt")
+    except PackageNotFoundError as exc:
+        raise ValueError(
+            "dbt v2 is not installed. Install dbt-run-macro in the Python "
+            "environment running dbt-run-macro."
+        ) from exc
+    if installed not in DBT_VERSIONS:
+        raise ValueError(
+            f"Unsupported dbt version {installed}; install dbt {DBT_VERSIONS}."
+        )
+    # These distributions own the same Python namespace and executable as dbt.
+    # pip cannot safely replace files shared by independently installed engines.
+    for conflicting in ("dbt-core", "dbt-oss"):
         try:
-            installed = version(distribution)
-        except PackageNotFoundError as exc:
-            raise ValueError(
-                f"{distribution} is not installed. Install dbt-run-macro[bigquery] "
-                "in the Python environment running dbt-run-macro."
-            ) from exc
-        if Version(installed).release[:2] != (1, 10):
-            raise ValueError(
-                f"Unsupported {distribution} version {installed}; install the 1.10 release family."
-            )
-        versions[distribution] = installed
-    return versions
+            distribution(conflicting)
+        except PackageNotFoundError:
+            continue
+        raise ValueError(
+            f"{conflicting} and dbt share a Python namespace. Install dbt-run-macro "
+            "in a clean virtual environment without other dbt engines."
+        )
+    # Adapter implementations are bundled with v2, so the engine versions them.
+    return {"dbt": installed, "adapter": name}

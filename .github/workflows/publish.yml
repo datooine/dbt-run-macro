@@ -59,6 +59,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: uv run --locked --extra bigquery python scripts/release.py --output "$GITHUB_OUTPUT"
+      - name: Export locked runtime dependencies
+        run: uv export --locked --no-dev --no-emit-project --extra bigquery --no-hashes --output-file "$RUNNER_TEMP/package-runtime.txt"
       - name: Set development version in this build checkout only
         if: steps.plan.outputs.kind == 'development'
         env:
@@ -71,7 +73,7 @@ jobs:
         run: |
           uv venv "$RUNNER_TEMP/package-smoke"
           for wheel in dist/*.whl; do
-            uv pip install --python "$RUNNER_TEMP/package-smoke/bin/python" "${wheel}[bigquery]"
+            uv pip install --python "$RUNNER_TEMP/package-smoke/bin/python" --constraint "$RUNNER_TEMP/package-runtime.txt" "${wheel}[bigquery]"
           done
           "$RUNNER_TEMP/package-smoke/bin/dbt-run-macro" --version
           "$RUNNER_TEMP/package-smoke/bin/python" -c 'import os, dbt_run_macro; assert dbt_run_macro.__version__ == os.environ["EXPECTED_VERSION"]'

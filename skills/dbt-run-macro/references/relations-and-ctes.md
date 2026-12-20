@@ -22,7 +22,10 @@ macro before substituting a CTE for a Relation argument.
 
 Descriptors work recursively in lists and ordinary JSON objects. They must have
 exactly one reserved key and a nonempty string value. Ordinary strings are data,
-not Jinja expressions. Other JSON values retain their types.
+not Jinja expressions. Other JSON values retain their types. Integers must be
+between `-2**63` and `2**64 - 1`, including in nested values; floating-point
+values must be finite. Out-of-range integers are rejected to prevent silent
+precision loss in the native engine.
 
 Without a template, CTE inputs wrap the selected macro's SQL in a result CTE and
 select from it. The macro must therefore return a complete query suitable for a

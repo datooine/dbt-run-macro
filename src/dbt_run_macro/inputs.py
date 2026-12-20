@@ -55,8 +55,14 @@ def validate(macro: str, adapter: str, args: dict | None, template: str | None) 
                         visit(item, f"{path}[{index}]")
             finally:
                 active.remove(id(value))
-        elif value is None or isinstance(value, (str, bool, int)):
+        elif value is None or isinstance(value, (str, bool)):
             return
+        elif isinstance(value, int):
+            if not -(2**63) <= value < 2**64:
+                raise ValueError(
+                    f"Integer outside dbt v2's JSON range at {path}: "
+                    "use a value between -2**63 and 2**64 - 1, or pass it as a string"
+                )
         elif isinstance(value, float) and math.isfinite(value):
             return
         else:

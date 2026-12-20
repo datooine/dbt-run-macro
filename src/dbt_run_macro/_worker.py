@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from .adapters import get_adapter
+from .compatibility import validate_catalog_access
 from .dependencies import resolve
 from .inputs import generate_model
 
@@ -20,10 +21,8 @@ def execute(workspace: Path, request: dict) -> str:
     project = {
         "name": PROJECT, "version": "1.0.0", "config-version": 2, "profile": PROJECT,
         "model-paths": ["models"], "packages-install-path": "dbt_packages",
-        "target-path": "target", "log-path": "logs",
+        "target-path": "target",
         "models": {"+enabled": False, PROJECT: {"+enabled": True}},
-        "seeds": {"+enabled": False}, "snapshots": {"+enabled": False},
-        "data_tests": {"+enabled": False},
     }
     profile = {PROJECT: {
         "target": "offline", "outputs": {"offline": get_adapter(request["adapter"]).output},
@@ -36,9 +35,10 @@ def execute(workspace: Path, request: dict) -> str:
     common = [
         "--project-dir", str(workspace), "--profiles-dir", str(workspace),
         "--profile", PROJECT, "--target", "offline", "--log-path", str(workspace / "logs"),
-        "--no-send-anonymous-usage-stats", "--no-use-colors", "--no-partial-parse",
-        "--no-populate-cache", "--no-static-parser",
+        "--no-send-anonymous-usage-stats", "--no-version-check",
+        "--use-v2-compatible-package-downloads",
     ]
+    runner = dbtRunner()
 
     def run_dbt(command):
         options = [command, *common]
@@ -46,8 +46,10 @@ def execute(workspace: Path, request: dict) -> str:
             options.extend([
                 "--no-introspect", "--select", "__invoke", "--threads", "1",
                 "--target-path", str(workspace / "target"),
+                "--static-analysis", "off", "--no-partial-parse", "--no-manage-state",
+                "--write-json",
             ])
-        result = dbtRunner().invoke(options)
+        result = runner.invoke(options)
         if not result.success:
             detail = str(result.exception) if result.exception else "see dbt diagnostics above"
             if result.result is not None and hasattr(result.result, "results"):
@@ -76,14 +78,19 @@ def execute(workspace: Path, request: dict) -> str:
         ):
             print(f"\n--- {name} ---\n{(workspace / name).read_text(encoding='utf-8')}")
         return ""
-    compiled = run_dbt("compile")
-    nodes = [
-        item.node for item in compiled.result.results
-        if item.node.unique_id == f"model.{PROJECT}.__invoke"
-    ]
-    if len(nodes) != 1 or not isinstance(nodes[0].compiled_code, str):
-        raise RuntimeError("dbt did not produce exactly one compiled __invoke model")
-    return nodes[0].compiled_code.rstrip() + "\n"
+    run_dbt("compile")
+    # Runner result internals differ across engines. The manifest is a versioned
+    # artifact and includes the selected node's complete rendered source.
+    try:
+        manifest = json.loads((workspace / "target" / "manifest.json").read_text(encoding="utf-8"))
+        node = manifest["nodes"][f"model.{PROJECT}.__invoke"]
+        sql = node["compiled_code"]
+        if node.get("compiled") is not True or not isinstance(sql, str):
+            raise ValueError("The selected node was not compiled")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError("dbt did not produce a compiled __invoke model") from exc
+    validate_catalog_access(manifest, node)
+    return sql.rstrip() + "\n"
 
 
 def main() -> int:
