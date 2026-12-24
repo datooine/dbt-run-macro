@@ -8,7 +8,8 @@ from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from unittest.mock import patch
 
-from support import LOCAL_SOURCE, binding
+import yaml
+from support import LOCAL_SOURCE
 
 import dbt_run_macro
 from dbt_run_macro import render
@@ -28,9 +29,10 @@ class ApiTests(unittest.TestCase):
             workspace = kwargs["cwd"]
             workspaces.append(workspace)
             request = json.loads(Path(command[-2]).read_text())
-            self.assertEqual(request["context"], {"value": "example"})
-            self.assertEqual(request["macros"], [{"name": "named", "alias": "selected", "package": LOCAL_SOURCE}])
-            self.assertEqual(request["template"], "{{ selected(data.value) }}")
+            self.assertIsInstance(request["vars"], str)
+            self.assertEqual(yaml.safe_load(request["vars"]), {"value": "example"})
+            self.assertEqual(request["packages"], [LOCAL_SOURCE])
+            self.assertEqual(request["template"], "{{ fixture_macros.named(var('value')) }}")
             self.assertEqual(kwargs["env"]["DBT_INTROSPECT"], "false")
             self.assertEqual(kwargs["env"]["DBT_DISABLE_VERSION_CHECK"], "true")
             Path(command[-1]).write_text(json.dumps({"sql": "SELECT 1\n"}))
@@ -38,7 +40,7 @@ class ApiTests(unittest.TestCase):
 
         diagnostics = io.StringIO()
         with patch("dbt_run_macro.api.subprocess.run", side_effect=worker), contextlib.redirect_stderr(diagnostics):
-            sql = render("{{ selected(data.value) }}", [binding("named", alias="selected")], "bigquery", context={"value": "example"})
+            sql = render("{{ fixture_macros.named(var('value')) }}", [LOCAL_SOURCE, LOCAL_SOURCE], "bigquery", vars={"value": "example"})
         self.assertEqual(sql, "SELECT 1\n")
         self.assertEqual(diagnostics.getvalue(), "dbt diagnostics\n")
         self.assertFalse(workspaces[0].exists())
@@ -55,7 +57,7 @@ class ApiTests(unittest.TestCase):
             for keep in (False, True):
                 diagnostics = io.StringIO()
                 with contextlib.redirect_stderr(diagnostics), self.assertRaisesRegex(RuntimeError, "compile failed"):
-                    _render("{{ named() }}", [binding("named")], "bigquery", keep_project=keep)
+                    _render("{{ fixture_macros.named() }}", [LOCAL_SOURCE], "bigquery", keep_project=keep)
                 self.assertEqual(workspaces[-1].exists(), keep)
                 if keep:
                     self.addCleanup(shutil.rmtree, workspaces[-1])
@@ -65,7 +67,7 @@ class ApiTests(unittest.TestCase):
         with patch("dbt_run_macro.api.subprocess.run", return_value=subprocess.CompletedProcess([], 9, "SELECT partial\n")):
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as output:
                 with self.assertRaisesRegex(RuntimeError, "without a valid result"):
-                    render("{{ named() }}", [binding("named")], "bigquery")
+                    render("{{ fixture_macros.named() }}", [LOCAL_SOURCE], "bigquery")
             self.assertEqual(output.getvalue(), "")
 
     def test_missing_dbt_has_actionable_error(self):

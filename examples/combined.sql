@@ -6,8 +6,8 @@ WITH orders AS (
 SELECT
     customer_id,
     order_id,
-    {{ surrogate_key(['customer_id', 'order_id']) }} AS order_key,
-    {{ surrogate_key(['customer_id']) }} AS customer_key,
-    {{ safe_divide(numerator='revenue', denominator='quantity') }} AS unit_revenue
+    {{ dbt_utils.generate_surrogate_key(['customer_id', 'order_id']) }} AS order_key,
+    {{ dbt_utils.generate_surrogate_key(['customer_id']) }} AS customer_key,
+    {{ dbt_utils.safe_divide(numerator='revenue', denominator='quantity') }} AS unit_revenue
 FROM orders
-WHERE quantity >= {{ data.minimum_quantity }}
+WHERE quantity >= {{ var('minimum_quantity', 1) }}

@@ -11,11 +11,7 @@ def render_sql() -> str:
     template = Path(__file__).with_suffix(".sql").read_text(encoding="utf-8")
     return render(
         template,
-        [{
-            "name": "generate_surrogate_key",
-            "alias": "surrogate_key",
-            "package": "dbt-labs/dbt_utils@1.4.1",
-        }],
+        ["dbt-labs/dbt_utils@1.4.1"],
         "bigquery",
     )
 

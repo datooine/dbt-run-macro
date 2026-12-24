@@ -9,7 +9,6 @@ import yaml
 from .adapters import get_adapter
 from .compatibility import validate_catalog_access
 from .dependencies import resolve
-from .inputs import generate_macros, generate_model
 
 PROJECT = "dbt_run_macro_generated"
 
@@ -20,7 +19,7 @@ def execute(workspace: Path, request: dict) -> str:
 
     project = {
         "name": PROJECT, "version": "1.0.0", "config-version": 2, "profile": PROJECT,
-        "model-paths": ["models"], "macro-paths": ["macros"],
+        "model-paths": ["models"],
         "packages-install-path": "dbt_packages",
         "target-path": "target",
         "models": {"+enabled": False, PROJECT: {"+enabled": True}},
@@ -28,23 +27,16 @@ def execute(workspace: Path, request: dict) -> str:
     profile = {PROJECT: {
         "target": "offline", "outputs": {"offline": get_adapter(request["adapter"]).output},
     }}
-    entries = []
-    package_indices = {}
-    for binding in request["macros"]:
-        key = json.dumps(binding["package"], sort_keys=True)
-        if key not in package_indices:
-            package_indices[key] = len(entries)
-            entries.append(binding["package"])
     for name, value in (
         ("dbt_project.yml", project), ("profiles.yml", profile),
-        ("packages.yml", {"packages": entries}),
+        ("packages.yml", {"packages": request["packages"]}),
     ):
         (workspace / name).write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
     common = [
         "--project-dir", str(workspace), "--profiles-dir", str(workspace),
         "--profile", PROJECT, "--target", "offline", "--log-path", str(workspace / "logs"),
         "--no-send-anonymous-usage-stats", "--no-version-check",
-        "--use-v2-compatible-package-downloads",
+        "--use-v2-compatible-package-downloads", "--vars", request["vars"],
     ]
     runner = dbtRunner()
 
@@ -59,6 +51,12 @@ def execute(workspace: Path, request: dict) -> str:
             ])
         result = runner.invoke(options)
         if not result.success:
+            if getattr(result, "exit_code", -1) is None and isinstance(result.exception, ValueError):
+                # Native argument parsing can reject otherwise well-formed YAML
+                # (for example, an out-of-range integer) before dbt starts.
+                raise ValueError(
+                    f"Invalid dbt {command} configuration: {result.exception}"
+                ) from result.exception
             detail = str(result.exception) if result.exception else "see dbt diagnostics above"
             if result.result is not None and hasattr(result.result, "results"):
                 messages = [item.message for item in result.result.results if item.message]
@@ -71,37 +69,23 @@ def execute(workspace: Path, request: dict) -> str:
             raise RuntimeError(f"dbt {command} failed: {detail}{hint}")
         return result
 
-    namespaces = resolve(
-        workspace, entries, request["versions"], run_dbt, request["no_cache"],
+    resolve(
+        workspace, request["packages"], request["versions"], run_dbt, request["no_cache"],
+        vars=request["vars"],
     )
-    installed = {PROJECT}
-    packages_directory = workspace / "dbt_packages"
-    if packages_directory.is_dir():
-        installed.update(
-            path.name for path in packages_directory.iterdir()
-            if (path / "dbt_project.yml").is_file()
-        )
-    bindings = []
-    for binding in request["macros"]:
-        if binding["alias"] in installed:
-            raise ValueError(f"Macro alias {binding['alias']!r} collides with a dbt package namespace")
-        key = json.dumps(binding["package"], sort_keys=True)
-        bindings.append({**binding, "namespace": namespaces[package_indices[key]]})
-    model = generate_model(request["template"], request["adapter"], request["context"])
     (workspace / "models").mkdir()
-    (workspace / "models" / "__render.sql").write_text(model, encoding="utf-8")
-    (workspace / "macros").mkdir()
-    (workspace / "macros" / "__bindings.sql").write_text(generate_macros(
-        bindings, request["template"], request["adapter"], request["context"],
-    ), encoding="utf-8")
+    (workspace / "models" / "__render.sql").write_text(
+        request["template"], encoding="utf-8", newline="",
+    )
     if request["dry_run"]:
         for name in (
             "dbt_project.yml", "profiles.yml", "packages.yml", "package-lock.yml",
-            "models/__render.sql", "macros/__bindings.sql",
+            "models/__render.sql",
         ):
             path = workspace / name
             if path.exists():
                 print(f"\n--- {name} ---\n{path.read_text(encoding='utf-8')}")
+        print(f"\n--- dbt --vars ---\n{request['vars']}")
         return ""
     run_dbt("compile")
     # Runner result internals differ across engines. The manifest is a versioned

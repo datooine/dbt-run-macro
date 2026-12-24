@@ -17,7 +17,10 @@ from dbt_run_macro.adapters import runtime_versions
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", help="Standard dependency reference; defaults to a temporary Git fixture")
-    parser.add_argument("--macro", default="no_args")
+    parser.add_argument(
+        "--macro", default="fixture_macros.no_args",
+        help="Package-qualified no-argument macro; defaults to fixture_macros.no_args",
+    )
     parser.add_argument("--warm-runs", type=int, default=3)
     options = parser.parse_args()
     if options.warm_runs < 1:
@@ -44,8 +47,8 @@ def main():
         for _ in range(options.warm_runs + 1):
             start = time.perf_counter()
             render(
-                "{{ benchmark_macro() }}",
-                [{"name": options.macro, "alias": "benchmark_macro", "package": package}],
+                "{{ " + options.macro + "() }}",
+                [package],
                 "bigquery",
             )
             timings.append(time.perf_counter() - start)

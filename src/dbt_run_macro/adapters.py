@@ -1,38 +1,16 @@
-"""Adapter-specific offline profiles and identifier parsing (internal)."""
+"""Adapter-specific offline profiles and runtime checks (internal)."""
 
-import re
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution, version
-from typing import Callable
 
 from packaging.specifiers import SpecifierSet
 
 DBT_VERSIONS = SpecifierSet(">=2.0.20,<2.1")
 
 
-def bigquery_relation(value: str) -> tuple[str, str, str]:
-    """Accept a conservative, unambiguous subset of BigQuery table paths."""
-    original = value
-    if value.startswith("`") and value.endswith("`"):
-        value = value[1:-1]
-    match = re.fullmatch(
-        r"([A-Za-z0-9_][A-Za-z0-9_-]*)\.([A-Za-z_][A-Za-z0-9_]*)\."
-        r"([A-Za-z_][A-Za-z0-9_-]*(?:\$[0-9]+|@[0-9]+)?)",
-        value,
-    )
-    if not match:
-        raise ValueError(
-            f"Invalid BigQuery $relation {original!r}: use project.dataset.table, "
-            "optionally enclosed in one pair of backticks. Individually quoted parts, "
-            "embedded dots, and whitespace are unsupported."
-        )
-    return match.group(1), match.group(2), match.group(3)
-
-
 @dataclass(frozen=True)
 class Adapter:
     output: dict
-    relation: Callable[[str], tuple[str, str, str]]
 
 
 ADAPTERS = {
@@ -47,7 +25,6 @@ ADAPTERS = {
             "token": "dbt-run-macro-offline-placeholder",
             "threads": 1,
         },
-        relation=bigquery_relation,
     ),
 }
 

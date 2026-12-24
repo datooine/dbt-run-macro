@@ -97,3 +97,7 @@ SELECT 1
 {% macro caller_select(label) %}
 SELECT '{{ label }}' AS label, {{ caller() | trim }} AS value
 {% endmacro %}
+
+{% macro configured_values() %}
+{{ return(tojson({'flag': var('fixture_flag', false), 'value': var('fixture_value', 'package-default')})) }}
+{% endmacro %}

@@ -49,18 +49,17 @@ def smoke_installed():
         )
         template = Path(temporary) / "model.sql"
         template.write_text(
-            "{% if data.enabled %}{{ answer() }}{% else %}SELECT 0{% endif %}\n",
+            "{% if var('enabled', false) %}{{ fixture_macros.no_args() }}"
+            "{% else %}SELECT 0{% endif %}\n",
             encoding="utf-8",
         )
-        bindings = [{"name": "no_args", "alias": "answer", "package": {"local": str(fixture)}}]
-        macros = Path(temporary) / "macros.json"
-        macros.write_text(json.dumps(bindings), encoding="utf-8")
-        context = Path(temporary) / "context.json"
-        context.write_text('{"enabled": true}', encoding="utf-8")
+        sources = [{"local": str(fixture)}]
+        packages = Path(temporary) / "packages.json"
+        packages.write_text(json.dumps(sources), encoding="utf-8")
         result = subprocess.run(
             [
                 str(console), str(template), "--adapter", "bigquery",
-                "--macros", str(macros), "--context", str(context),
+                "--packages", str(packages), "--vars", '{"enabled":true}',
             ],
             cwd=temporary, env=env, capture_output=True, text=True, check=False,
         )
@@ -68,17 +67,16 @@ def smoke_installed():
             raise RuntimeError(f"Installed CLI smoke test failed:\n{result.stderr}\n{result.stdout}")
         subprocess.run([
             sys.executable, "-c", "from dbt_run_macro import render; "
-            f"assert render({template.read_text(encoding='utf-8')!r}, {bindings!r}, "
-            "'bigquery', context={'enabled': True}).strip() == 'SELECT 42 AS answer'",
+            f"assert render({template.read_text(encoding='utf-8')!r}, {sources!r}, "
+            "'bigquery', vars={'enabled': True}).strip() == 'SELECT 42 AS answer'",
         ], cwd=temporary, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     print("Installed dbt v2 runtime, CLI, and Python API passed")
 
 
 def check_source_examples(artifact: Path):
-    expected = {"examples/README.md"}
+    expected = {"examples/README.md", "examples/packages.json"}
     for name in ("generate_surrogate_key", "deduplicate", "combined"):
-        expected.update(f"examples/{name}.{suffix}" for suffix in ("py", "sh", "sql", "macros.json"))
-    expected.update({"examples/deduplicate.context.json", "examples/combined.context.json"})
+        expected.update(f"examples/{name}.{suffix}" for suffix in ("py", "sh", "sql"))
     with tarfile.open(artifact, "r:gz") as archive:
         paths = {member.name.split("/", 1)[-1] for member in archive.getmembers() if member.isfile()}
     if missing := expected - paths:

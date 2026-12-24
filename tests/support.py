@@ -1,4 +1,3 @@
-import json
 import os
 import shutil
 import subprocess
@@ -7,16 +6,9 @@ from pathlib import Path
 FIXTURE = Path(__file__).parent / "fixtures" / "tiny_package"
 GUARD = Path(__file__).parent / "offline_guard"
 LOCAL_SOURCE = {"local": str(FIXTURE.resolve())}
-LOCAL = json.dumps(LOCAL_SOURCE)
 SECOND_FIXTURE = FIXTURE.parent / "second_package"
 SECOND_SOURCE = {"local": str(SECOND_FIXTURE.resolve())}
 
-
-def binding(name, *, alias=None, package=None):
-    result = {"name": name, "package": LOCAL_SOURCE if package is None else package}
-    if alias is not None:
-        result["alias"] = alias
-    return result
 
 
 def offline_environment(root: Path) -> dict:
@@ -34,7 +26,7 @@ def offline_environment(root: Path) -> dict:
     }
 
 
-def git_package(root: Path, *, subdirectory=None, checkout_name="git-fixture") -> str:
+def git_package(root: Path, *, subdirectory=None, checkout_name="git-fixture") -> dict:
     checkout = root / checkout_name
     destination = checkout / subdirectory if subdirectory else checkout
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -51,4 +43,4 @@ def git_package(root: Path, *, subdirectory=None, checkout_name="git-fixture") -
     entry = {"git": checkout.as_uri(), "revision": revision}
     if subdirectory:
         entry["subdirectory"] = subdirectory
-    return json.dumps(entry)
+    return entry

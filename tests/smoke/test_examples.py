@@ -27,8 +27,6 @@ GIT_SOURCE = {
 
 
 def normalized_sql(sql):
-    # Each invocation deliberately creates private CTE names.
-    sql = re.sub(r"__dbt_run_macro_[a-f0-9]+_", "__dbt_run_macro_ID_", sql)
     return " ".join(sql.split())
 
 
@@ -36,7 +34,7 @@ class ExampleSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if sys.platform == "linux" and SHELL is None:
-            raise RuntimeError("The Linux smoke job requires POSIX sh to run both CLI examples")
+            raise RuntimeError("The Linux smoke job requires POSIX sh to run the CLI examples")
         temporary = tempfile.TemporaryDirectory(prefix="dbt-real-package-examples-")
         cls.addClassCleanup(temporary.cleanup)
         cls.root = Path(temporary.name).resolve()
@@ -61,22 +59,33 @@ class ExampleSmokeTests(unittest.TestCase):
             XDG_CACHE_HOME=str(cls.root / "warm-native-cache"),
         )
         cls.warm_environment = warm_environment
-        warm = subprocess.run(
+        warm_commands = [
             [
                 sys.executable, "-m", "dbt_run_macro",
                 str(PROJECT_ROOT / "examples" / "generate_surrogate_key.sql"),
-                "--adapter", "bigquery", "--macros",
-                str(PROJECT_ROOT / "examples" / "generate_surrogate_key.macros.json"),
+                "--adapter", "bigquery", "--packages",
+                str(PROJECT_ROOT / "examples" / "packages.json"),
                 "--dry-run",
             ],
-            cwd=cls.cwd, env=warm_environment, capture_output=True,
-            encoding="utf-8", check=False, timeout=300,
-        )
-        if warm.returncode or warm.stdout or "dbt_project.yml" not in warm.stderr:
-            raise RuntimeError(
-                f"Could not warm the real Hub dependency cache with --dry-run\n"
-                f"exit status: {warm.returncode}\nstdout:\n{warm.stdout}\nstderr:\n{warm.stderr}"
+            [
+                sys.executable, "-m", "dbt_run_macro",
+                str(PROJECT_ROOT / "examples" / "combined.sql"),
+                "--adapter", "bigquery", "--packages",
+                str(PROJECT_ROOT / "examples" / "packages.json"),
+                "--vars", json.dumps({"minimum_quantity": 0}, sort_keys=True, ensure_ascii=True),
+                "--dry-run",
+            ],
+        ]
+        for command in warm_commands:
+            warm = subprocess.run(
+                command, cwd=cls.cwd, env=warm_environment, capture_output=True,
+                encoding="utf-8", check=False, timeout=300,
             )
+            if warm.returncode or warm.stdout or "dbt_project.yml" not in warm.stderr:
+                raise RuntimeError(
+                    f"Could not warm the real Hub dependency cache with --dry-run\n"
+                    f"exit status: {warm.returncode}\nstdout:\n{warm.stdout}\nstderr:\n{warm.stderr}"
+                )
         if not list((cls.root / "cache" / "index").glob("*.json")):
             raise RuntimeError("The Hub dry run did not create a reusable dependency snapshot")
         if (cls.root / "native-cache").exists():
@@ -108,11 +117,15 @@ class ExampleSmokeTests(unittest.TestCase):
         )
         return result.stdout
 
-    def assert_surrogate_key(self, sql):
+    def assert_surrogate_key(self, sql, *, nulls_as_empty=False):
         self.assertRegex(sql, r"(?i)to_hex\s*\(\s*md5\s*\(")
         for field in ("customer_id", "order_id"):
             self.assertRegex(sql, rf"(?i)cast\s*\(\s*{field}\s+as\s+string\s*\)")
-        self.assertIn("_dbt_utils_surrogate_key_null_", sql)
+        if nulls_as_empty:
+            self.assertNotIn("_dbt_utils_surrogate_key_null_", sql)
+            self.assertRegex(sql, r"(?i)coalesce\s*\(\s*cast\s*\(customer_id as string\), ''\)")
+        else:
+            self.assertIn("_dbt_utils_surrogate_key_null_", sql)
         self.assertIn("'-'", sql)
         compact = normalized_sql(sql)
         self.assertIn(
@@ -134,10 +147,10 @@ class ExampleSmokeTests(unittest.TestCase):
         self.assertRegex(compact, r"(?i)order by updated_at DESC\s+limit 1")
         self.assertRegex(compact, r"(?i)\[\s*offset\s*\(\s*0\s*\)\s*\]")
         self.assertRegex(compact, r"(?i)group by customer_id\b")
-        self.assertRegex(compact, r"(?i)^WITH __dbt_run_macro_ID_input_0 AS\s*\(")
-        self.assertRegex(compact, r"(?i)from __dbt_run_macro_ID_input_0\b")
-        self.assertNotIn("__dbt_run_macro_ID_result", compact)
-        self.assertNotIn("$cte", sql)
+        self.assertRegex(compact, r"(?i)^WITH updates AS\s*\(")
+        self.assertRegex(compact, r"(?i)from updates\b")
+        self.assertRegex(compact, r"(?i)\), result AS\s*\(")
+        self.assertRegex(compact, r"(?i)SELECT \* FROM result\s*$")
         self.assertNotIn("{{", sql)
 
     def assert_combined(self, sql):
@@ -150,7 +163,7 @@ class ExampleSmokeTests(unittest.TestCase):
         self.assertIn("UNION ALL SELECT 1, 102, 20, 0", compact)
         self.assertIn("UNION ALL SELECT 2, 201, 18, 2", compact)
         self.assertNotIn("{{", sql)
-        self.assertNotIn("data.minimum_quantity", sql)
+        self.assertNotIn("var(", sql)
 
     def test_python_surrogate_key(self):
         self.assert_surrogate_key(self.render("generate_surrogate_key", "py"))
@@ -162,14 +175,13 @@ class ExampleSmokeTests(unittest.TestCase):
         self.assert_combined(self.render("combined", "py"))
 
     def test_commit_pinned_public_git_source_without_hub_download(self):
-        bindings = self.root / "git.macros.json"
-        bindings.write_text(json.dumps([{
-            "name": "generate_surrogate_key", "alias": "surrogate_key", "package": GIT_SOURCE,
-        }]), encoding="utf-8")
+        packages = self.root / "git.packages.json"
+        packages.write_text(json.dumps([GIT_SOURCE]), encoding="utf-8")
         command = [
             sys.executable, "-m", "dbt_run_macro",
             str(PROJECT_ROOT / "examples" / "generate_surrogate_key.sql"),
-            "--adapter", "bigquery", "--macros", str(bindings),
+            "--adapter", "bigquery", "--packages", str(packages),
+            "--vars", '{"surrogate_key_treat_nulls_as_empty_strings": true}',
         ]
         warm = subprocess.run(
             [*command, "--dry-run"], cwd=self.cwd, env=self.warm_environment,
@@ -188,7 +200,7 @@ class ExampleSmokeTests(unittest.TestCase):
         self.assertIn("Using cached dbt dependencies", result.stderr)
         self.assertNotIn("Using cached dbt dependencies", result.stdout)
         self.assertTrue(result.stdout.endswith("\n"))
-        self.assert_surrogate_key(result.stdout)
+        self.assert_surrogate_key(result.stdout, nulls_as_empty=True)
 
     @unittest.skipUnless(SHELL, "POSIX sh is unavailable")
     def test_shell_surrogate_key_matches_python(self):

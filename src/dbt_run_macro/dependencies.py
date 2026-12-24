@@ -73,7 +73,7 @@ def parse_package(value: str | dict) -> dict:
     for flag in ("install_prerelease", "warn-unpinned"):
         if flag in entry and not isinstance(entry[flag], bool):
             raise ValueError(f"The dependency {flag} must be a boolean")
-    if source == "local":
+    if source == "local" and not any(marker in entry["local"] for marker in ("{{", "{%", "{#")):
         path = Path(entry["local"]).expanduser().resolve()
         if not (path / "dbt_project.yml").is_file():
             raise ValueError(f"Local dependency has no dbt_project.yml: {path}")
@@ -81,39 +81,27 @@ def parse_package(value: str | dict) -> dict:
     return entry
 
 
-def namespace(project: Path, entry: dict) -> str:
+def _installed_names(project: Path) -> list[str]:
     lock = yaml.safe_load((project / "package-lock.yml").read_text(encoding="utf-8"))
     if (
         not isinstance(lock, dict) or not isinstance(lock.get("packages"), list)
         or any(not isinstance(item, dict) for item in lock["packages"])
     ):
         raise RuntimeError("Invalid dbt dependency lock file")
-    source = next(key for key in SOURCES if key in entry)
-
-    def same_source(item):
-        value = item.get(source)
-        if source == "local" and isinstance(value, str):
-            # v2 writes local paths relative to the generated project's directory,
-            # even when packages.yml supplied an absolute source path.
-            return (project / value).resolve() == Path(entry[source]).resolve()
-        return value == entry[source]
-
-    matches = [
-        item for item in lock["packages"]
-        if same_source(item)
-        and item.get("subdirectory") == entry.get("subdirectory")
-    ]
-    if len(matches) != 1:
-        raise RuntimeError("Could not identify the requested package in dbt's dependency lock file")
-    name = matches[0].get("name")
-    if not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
-        raise RuntimeError("The selected dependency has an invalid dbt namespace")
-    metadata = yaml.safe_load(
-        (project / "dbt_packages" / name / "dbt_project.yml").read_text(encoding="utf-8")
-    )
-    if not isinstance(metadata, dict) or metadata.get("name") != name:
-        raise RuntimeError("Installed package metadata does not match the dependency lock file")
-    return name
+    names = []
+    for package in lock["packages"]:
+        name = package.get("name")
+        if not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
+            raise RuntimeError("An installed dependency has an invalid dbt namespace")
+        if name in names:
+            raise RuntimeError("Different dependency sources resolve to the same dbt namespace")
+        metadata = yaml.safe_load(
+            (project / "dbt_packages" / name / "dbt_project.yml").read_text(encoding="utf-8")
+        )
+        if not isinstance(metadata, dict) or metadata.get("name") != name:
+            raise RuntimeError("Installed package metadata does not match the dependency lock file")
+        names.append(name)
+    return names
 
 
 def cache_root() -> Path:
@@ -132,12 +120,11 @@ def _declaration_key(entry: dict) -> str:
     return json.dumps(entry, sort_keys=True)
 
 
-def _prepare_entries(entries: list[dict]) -> tuple[list[dict], list[str]]:
+def _prepare_entries(entries: list[dict]) -> list[dict]:
     if not isinstance(entries, list):
         raise ValueError("Dependencies must be a list of package declarations")
     unique = {}
     sources = {}
-    requested = []
     for raw in entries:
         entry = parse_package(raw)
         key = _declaration_key(entry)
@@ -147,50 +134,45 @@ def _prepare_entries(entries: list[dict]) -> tuple[list[dict], list[str]]:
             raise ValueError("Conflicting declarations for the same dependency source")
         sources[identity] = key
         unique.setdefault(key, entry)
-        requested.append(key)
-    return list(unique.values()), requested
-
-
-def _namespaces(project: Path, entries: list[dict]) -> list[str]:
-    names = [namespace(project, entry) for entry in entries]
-    if len(set(names)) != len(names):
-        raise RuntimeError("Different dependency sources resolve to the same dbt namespace")
-    return names
+    return list(unique.values())
 
 
 def resolve(
     project: Path, entries: list[dict], versions: dict, run_dbt, no_cache: bool,
+    *, vars: str = "{}",
 ) -> list[str]:
-    unique, requested = _prepare_entries(entries)
+    unique = _prepare_entries(entries)
     if not unique:
         return []
+    if not isinstance(vars, str):
+        raise ValueError("Dependency vars must be serialized YAML/JSON text")
     if no_cache or any("local" in entry for entry in unique):
         run_dbt("deps")
-        names = _namespaces(project, unique)
-    else:
-        names = _resolve_with_cache_fallback(project, unique, versions, run_dbt)
-    mapping = {_declaration_key(entry): name for entry, name in zip(unique, names)}
-    return [mapping[key] for key in requested]
+        return _installed_names(project)
+    return _resolve_with_cache_fallback(project, unique, versions, run_dbt, vars)
 
 
 def _resolve_with_cache_fallback(
-    project: Path, entries: list[dict], versions: dict, run_dbt,
+    project: Path, entries: list[dict], versions: dict, run_dbt, variables: str,
 ) -> list[str]:
     try:
-        return _resolve_cached(project, entries, versions, run_dbt)
+        return _resolve_cached(project, entries, versions, run_dbt, variables)
     except OSError as exc:
         print(f"Dependency cache unavailable; resolving without it: {exc}", file=sys.stderr)
         try:
             # A snapshot write may fail after dependency installation has succeeded.
-            return _namespaces(project, entries)
+            return _installed_names(project)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, yaml.YAMLError):
             run_dbt("deps")
-            return _namespaces(project, entries)
+            return _installed_names(project)
 
 
-def _resolve_cached(project: Path, entries: list[dict], versions: dict, run_dbt) -> list[str]:
+def _resolve_cached(
+    project: Path, entries: list[dict], versions: dict, run_dbt, variables: str,
+) -> list[str]:
     identity = json.dumps({
-        "format": 2, "packages": sorted(entries, key=_declaration_key), "versions": versions,
+        "format": 3, "packages": sorted(entries, key=_declaration_key), "versions": versions,
+        "vars_sha256": hashlib.sha256(variables.encode("utf-8")).hexdigest(),
     }, sort_keys=True)
     request_key = hashlib.sha256(identity.encode()).hexdigest()
     root = cache_root()
@@ -210,7 +192,7 @@ def _resolve_cached(project: Path, entries: list[dict], versions: dict, run_dbt)
                 raise ValueError("Dependency cache lock digest mismatch")
             shutil.copyfile(snapshot / "package-lock.yml", project / "package-lock.yml")
             _copy_packages(snapshot / "dbt_packages", project / "dbt_packages")
-            names = _namespaces(project, entries)
+            names = _installed_names(project)
             print("Using cached dbt dependencies", file=sys.stderr)
             return names
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, yaml.YAMLError):
@@ -219,7 +201,7 @@ def _resolve_cached(project: Path, entries: list[dict], versions: dict, run_dbt)
             (project / "package-lock.yml").unlink(missing_ok=True)
 
         run_dbt("deps")
-        names = _namespaces(project, entries)
+        names = _installed_names(project)
         lock_path = project / "package-lock.yml"
         lock = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
         if any("local" in item for item in lock["packages"]):

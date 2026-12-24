@@ -1,47 +1,42 @@
-# Relations and SQL-backed CTEs
+# SQL CTEs and native Relations
 
-Place descriptors in the static `context` object, which is exposed under `data`.
-They work recursively in arrays and ordinary objects.
-
-## Native Relation
-
-```json
-{"table":{"$relation":"my-project.raw.events"}}
-```
-
-`data.table` becomes a native BigQuery Relation constructed without a warehouse
-request. Pass it to a SQL-generating macro expecting a Relation. Identifiers
-have exactly three parts, optionally enclosed together in one pair of backticks.
-Individually quoted parts, embedded dots, and whitespace are rejected. The dbt
-adapter supplies quoting; project names may contain hyphens and table decorators
-are accepted.
-
-## Query-backed CTE
-
-```json
-{"updates":{"$cte":"SELECT 1 AS customer_id, 10 AS updated_at"}}
-```
-
-`data.updates` becomes a generated identifier string, not a native Relation.
-It works with macros that interpolate relation-like identifiers into SQL; it
-cannot provide catalog metadata. The template must explicitly emit the input
-CTE definitions with `input_ctes()`:
+Use ordinary SQL CTEs to supply query results to a macro that accepts a
+relation-like identifier:
 
 ```sql
-WITH {{ input_ctes() }}
-{{ deduplicate(data.updates, 'customer_id', 'updated_at DESC') }}
+WITH updates AS (
+    SELECT 1 AS customer_id, 10 AS updated_at
+    UNION ALL SELECT 1, 20
+    UNION ALL SELECT 2, 30
+),
+result AS (
+    {{ dbt_utils.deduplicate(
+        relation='updates',
+        partition_by='customer_id',
+        order_by='updated_at DESC'
+    ) }}
+)
+SELECT * FROM result
 ```
 
-The tool does not add a result wrapper. Multiple inputs receive distinct,
-deterministic identifiers. The template owns `WITH`, commas, and surrounding
-query composition; see [templates](templates.md).
+The macro receives `'updates'` as a string and interpolates its name into SQL.
+It does not receive a native Relation or gain catalog metadata. Inspect the
+macro's expected argument type before substituting a CTE name.
 
-Descriptors require exactly one reserved key and a nonempty string value.
-Defining a `$cte` dictionary dynamically inside Jinja does not register a CTE.
-CTE SQL and ordinary strings are data, so embedded Jinja is not re-evaluated.
-An ordinary SQL string does not automatically create a CTE.
+When a macro needs a Relation object and its properties, construct one with
+native dbt Jinja:
 
-Other JSON values retain their types. Integers must be between `-2**63` and
-`2**64 - 1`, including in nested values; floats must be finite. Context keys may
-be arbitrary strings, accessible through `data['some-key']` when dot notation
-is unsuitable.
+```sql
+{% set events = api.Relation.create(
+    database='my-project', schema='raw', identifier='events'
+) %}
+SELECT * FROM {{ events }}
+```
+
+The object can be passed directly to a macro expecting a native Relation.
+Constructing it does not issue a warehouse request. Quoting and available
+properties follow dbt's BigQuery Relation behavior; catalog-dependent macros
+remain unsupported.
+
+The template owns all SQL composition. It can use native `var()` values,
+assignments, loops, and package-qualified calls; see [templates](templates.md).

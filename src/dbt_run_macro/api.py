@@ -14,35 +14,44 @@ from .inputs import validate
 
 def render(
     template: str,
-    macros: list[dict],
+    packages: list[str | dict],
     adapter: str,
     *,
-    context: dict | None = None,
+    vars: dict | None = None,
 ) -> str:
-    """Compile a SQL/Jinja model using a list of package macro bindings.
+    """Compile a SQL/Jinja model with package dependencies and native dbt vars.
 
-    ``template`` is source text, not a file path. Each binding declares ``name``,
-    ``package`` (a Hub reference or standard dbt dependency), and optional ``alias``.
-    ``context`` is available as ``data`` in the template. Relations and CTE inputs
-    are prepared from its singleton descriptors before compilation.
+    ``template`` is source text, not a file path. ``packages`` accepts versioned
+    Hub references or standard dbt dependency entries. Templates call package
+    macros directly by their dbt namespaces. ``vars`` is a JSON-compatible dict
+    passed through dbt's --vars option and accessed with the native var() function.
     Invalid inputs raise ValueError; dependency/compilation failures raise RuntimeError.
     dbt diagnostics are written to stderr. No warehouse credentials are required.
     """
-    return _render(template, macros, adapter, context=context)
+    return _render(template, packages, adapter, vars=vars)
 
 
 def _render(
-    template, macros, adapter, *, context=None,
+    template, packages, adapter, *, vars=None, cli_vars=None,
     dry_run=False, no_cache=False, keep_project=False,
 ) -> str:
-    bindings, data = validate(template, macros, adapter, context)
+    entries, variables = validate(template, packages, adapter, vars)
+    if cli_vars is not None and vars is not None:
+        raise ValueError("Pass either SDK vars or CLI --vars, not both")
+    if cli_vars is not None and not isinstance(cli_vars, str):
+        raise ValueError("--vars must be a YAML dictionary string (JSON is also accepted)")
+    # Let dbt parse CLI YAML, preserving its scalar interpretation and errors.
+    variables_yaml = (
+        cli_vars if cli_vars is not None
+        else json.dumps(variables, ensure_ascii=True, allow_nan=False, sort_keys=True)
+    )
     versions = runtime_versions(adapter)
     workspace = Path(tempfile.mkdtemp(prefix="dbt-run-macro-"))
     try:
         request = workspace / ".dbt-run-macro-request.json"
         response = workspace / ".dbt-run-macro-response.json"
         request.write_text(json.dumps({
-            "macros": bindings, "adapter": adapter, "context": data,
+            "packages": entries, "adapter": adapter, "vars": variables_yaml,
             "template": template, "dry_run": dry_run, "no_cache": no_cache,
             "versions": versions,
         }, allow_nan=False), encoding="utf-8")

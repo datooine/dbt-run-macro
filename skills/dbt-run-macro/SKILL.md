@@ -1,54 +1,61 @@
 ---
 name: dbt-run-macro
-description: Render complete SQL/Jinja templates using callable dbt package macros through the dbt-run-macro Python render API or file-based CLI, including repeated calls, multiple packages, JSON context, native Relations, and explicit CTE composition. Warehouse execution and catalog-dependent macros are unsupported.
+description: Compile SQL/Jinja templates using native package-qualified dbt macros through the dbt-run-macro Python render API or CLI, with ordinary SQL composition and native dbt variables. Warehouse execution and catalog-dependent macros are unsupported.
 ---
 
-Use `dbt-run-macro` to compile a complete SQL template with declared package
-macros. Import `render` from `dbt_run_macro`, or use the `dbt-run-macro` CLI.
-BigQuery and the full `dbt` v2 engine (`>=2.0.20,<2.1`) are supported. Install
-into a clean environment when migrating from another dbt engine; mixed
+Use `dbt-run-macro` to compile a complete SQL/Jinja template with package
+dependencies. Import `render` from `dbt_run_macro`, or use the `dbt-run-macro`
+CLI. BigQuery and the full `dbt` v2 engine (`>=2.0.20,<2.1`) are supported.
+Use a clean environment when migrating from another dbt engine; mixed
 `dbt-core`/`dbt-oss` installations share namespace files and are rejected.
 
-Inspect macro source or documentation for its name, signature, SQL shape, and
-adapter requirements. A binding contains `name`, `package`, and an optional
-`alias` defaulting to `name`. Call the alias with arguments directly in Jinja;
-several bindings and repeated calls can share one template. Repeated package
-sources are resolved together once. Do not invent macro names or signatures.
+Inspect package source or documentation for macro names, signatures, SQL shape,
+and adapter requirements. Use native package-qualified calls such as
+`dbt_utils.generate_surrogate_key(['customer_id', 'order_id'])`. One template
+can call several macros or repeat calls with different arguments. List each
+package source in `packages`; repeated sources are deduplicated and resolved
+together with their transitive dependencies.
 
-- Read [CLI and Python](references/cli.md) for the API, JSON files, package
-  declarations, output contracts, and troubleshooting controls.
-- Read [Templates](references/templates.md) for callable aliases, `data` context,
-  native Jinja composition, and complete SQL layout.
-- Read [Relations and CTEs](references/relations-and-ctes.md) for static context
-  descriptors. A `$cte` value becomes an identifier string, not a Relation.
+- Read [CLI and Python](references/cli.md) for the API, dependency JSON file,
+  native `--vars` mapping, output contracts, and troubleshooting controls.
+- Read [Templates](references/templates.md) for native calls, SQL composition,
+  variables, defaults, and package-internal variable behavior.
+- Read [SQL CTEs and Relations](references/relations-and-ctes.md) when composing
+  queries or calling a macro that expects a native Relation object.
 
-Python `render(template, macros, adapter, context=...)` accepts template source
-text. The CLI accepts a template file path, `--adapter`, `--macros` pointing
-to a JSON binding array, and optional `--context` pointing to a JSON object.
-Context is available only under `data`; it does not replace dbt globals.
+Python `render(template, packages, adapter, vars=...)` accepts template source
+text. The CLI takes a template file, `--adapter`, and `--packages` pointing to a
+JSON dependency array. Optional `--vars` is an inline YAML mapping, including
+JSON, using dbt's native syntax. Supplied SQL is passed to dbt unchanged; there
+is no Python/Jinja rendering pass.
 
-Every render uses a full template. Put expressions in a `SELECT`, place complete
-queries where they belong, and write `WITH`, commas, and result composition
-explicitly. When context contains `$cte` descriptors, call `input_ctes()` to
-place their definitions. The tool does not add a query wrapper. An empty binding
-list can render plain SQL/Jinja.
+Write ordinary SQL CTEs and subqueries explicitly. Pass a CTE name as a string
+to macros accepting relation-like identifiers. Construct `api.Relation.create`
+in Jinja only when a macro requires a native Relation. dbt compiles the SQL;
+the tool does not add query composition automatically.
 
-Use v2-compatible package revisions and transitive dependencies. Hub shorthand
-means Hub, not GitHub; non-Hub repositories use a native Git source object with
-`git`, `revision`, and optional `subdirectory`. Namespace selection follows the
-installed project's metadata. Private SSH repositories need external Git/SSH
-authentication; warehouse credentials are not required for supported macros.
+Variables are forwarded through native dbt `--vars` for both dependency
+resolution and compilation. They reach template and package-internal `var()`
+calls. Use native defaults with `var('name', default)`; a missing required
+variable produces the underlying dbt error. Variables affect dependency cache
+identity because package declarations can use them. Warm the same variable
+representation before relying on an offline snapshot.
+
+Use v2-compatible packages and transitive dependencies. Hub shorthand means
+Hub; non-Hub repositories use a native Git object with `git`, `revision`, and
+optional `subdirectory`. Native calls use the installed project's actual
+namespace. Private SSH repositories need external Git/SSH authentication.
 
 Prefer macros that generate SQL from supplied arguments. `run_query`, catalog
 introspection, warehouse-dependent methods, and operational side effects are
 unsupported. A conservative check of the template and reachable macro bodies
 rejects known catalog methods and dynamic adapter lookup, including inactive
 branches and object method calls through helpers. Unrelated macros elsewhere
-in a package do not prevent rendering. Inspect the underlying dbt diagnostic
-before attributing an ambiguous failure to warehouse access.
+in a package do not prevent rendering. Inspect dbt's diagnostic before
+attributing an ambiguous failure to warehouse access.
 
-Return or save generated SQL as requested. Successful stdout contains only SQL;
-diagnostics go to stderr and failures emit no partial SQL. Dependency downloads
-may require network access; cached or local inputs permit offline dependency
-resolution. Templates and package code are trusted inputs, not an execution
-sandbox. Compilation does not authorize or perform warehouse execution.
+Return or save generated SQL as requested. Successful stdout contains SQL;
+diagnostics go to stderr and failures emit no partial SQL. Package downloads
+may require network access; supported compilation needs no warehouse credentials.
+Templates and package code are trusted inputs, not an execution sandbox.
+Compilation does not authorize or perform warehouse execution.

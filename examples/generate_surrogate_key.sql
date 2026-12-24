@@ -6,5 +6,5 @@ WITH orders AS (
 SELECT
     customer_id,
     order_id,
-    {{ surrogate_key(field_list=['customer_id', 'order_id']) }} AS surrogate_key
+    {{ dbt_utils.generate_surrogate_key(field_list=['customer_id', 'order_id']) }} AS surrogate_key
 FROM orders
