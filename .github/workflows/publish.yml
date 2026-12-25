@@ -40,6 +40,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       sha: ${{ steps.plan.outputs.sha }}
+      artifact_id: ${{ steps.upload_artifacts.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -67,6 +68,11 @@ jobs:
           BUILD_VERSION: ${{ steps.plan.outputs.version }}
         run: uv version --no-sync "$BUILD_VERSION"
       - run: uv build --no-sources
+      - name: Validate distribution versions and registry
+        env:
+          EXPECTED_VERSION: ${{ steps.plan.outputs.version }}
+          REGISTRY: ${{ steps.plan.outputs.kind == 'release' && 'pypi' || 'testpypi' }}
+        run: python scripts/validate_distributions.py --directory dist --version "$EXPECTED_VERSION" --registry "$REGISTRY"
       - name: Verify wheel and source distribution installations
         env:
           EXPECTED_VERSION: ${{ steps.plan.outputs.version }}
@@ -83,8 +89,9 @@ jobs:
           "$RUNNER_TEMP/package-smoke/bin/python" -c 'import os, dbt_run_macro; assert dbt_run_macro.__version__ == os.environ["EXPECTED_VERSION"]'
           "$RUNNER_TEMP/package-smoke/bin/python" scripts/smoke_distribution.py
       - uses: actions/upload-artifact@v4
+        id: upload_artifacts
         with:
-          name: distributions
+          name: distributions-${{ github.run_attempt }}
           path: dist/
           if-no-files-found: error
 
@@ -121,12 +128,30 @@ jobs:
     runs-on: ubuntu-latest
     environment: testpypi
     permissions:
+      contents: read
       id-token: write
     steps:
+      - name: Require the build artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: distributions
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
           path: dist/
+      - name: Validate distribution versions and registry
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          REGISTRY: testpypi
+        run: python scripts/validate_distributions.py --directory dist --version "$EXPECTED_VERSION" --registry "$REGISTRY"
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
@@ -139,12 +164,30 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      contents: read
       id-token: write
     steps:
+      - name: Require the build artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: distributions
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
           path: dist/
+      - name: Validate distribution versions and registry
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          REGISTRY: pypi
+        run: python scripts/validate_distributions.py --directory dist --version "$EXPECTED_VERSION" --registry "$REGISTRY"
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
