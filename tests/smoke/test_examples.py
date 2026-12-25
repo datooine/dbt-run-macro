@@ -1,4 +1,4 @@
-"""Run the shipped examples against a real, pinned dbt Hub package.
+"""Run the shipped examples against real, pinned Hub and Git packages.
 
 This separate discovery directory requires network access only to warm the
 dependency snapshot. Every example then runs with the offline test guard.
@@ -26,6 +26,7 @@ GIT_SOURCE = {
 }
 HUB_PACKAGE = "dbt-labs/dbt_utils@1.4.1"
 SESSIONIZE_PACKAGE = "git+https://github.com/datooine/dbt-event-patterns.git@0.1.0"
+ADAPTERS = ("bigquery", "snowflake", "duckdb")
 
 
 def normalized_sql(sql):
@@ -61,20 +62,22 @@ class ExampleSmokeTests(unittest.TestCase):
             XDG_CACHE_HOME=str(cls.root / "warm-native-cache"),
         )
         cls.warm_environment = warm_environment
-        warm_commands = [
-            [
-                sys.executable, "-m", "dbt_run_macro",
-                str(PROJECT_ROOT / "examples" / "generate_surrogate_key.sql"),
-                "--adapter", "bigquery", "--packages", HUB_PACKAGE,
-                "--dry-run",
-            ],
-            [
-                sys.executable, "-m", "dbt_run_macro",
-                str(PROJECT_ROOT / "examples" / "combined.sql"),
-                "--adapter", "bigquery", "--packages", HUB_PACKAGE,
-                "--vars", json.dumps({"minimum_quantity": 0}, sort_keys=True, ensure_ascii=True),
-                "--dry-run",
-            ],
+        warm_commands = []
+        for adapter in ADAPTERS:
+            for name, variables in (
+                ("generate_surrogate_key", None), ("combined", {"minimum_quantity": 0}),
+            ):
+                command = [
+                    sys.executable, "-m", "dbt_run_macro",
+                    str(PROJECT_ROOT / "examples" / f"{name}.sql"),
+                    "--adapter", adapter, "--packages", HUB_PACKAGE, "--dry-run",
+                ]
+                if variables is not None:
+                    command.extend([
+                        "--vars", json.dumps(variables, sort_keys=True, ensure_ascii=True),
+                    ])
+                warm_commands.append(command)
+        warm_commands.append(
             [
                 sys.executable, "-m", "dbt_run_macro",
                 str(PROJECT_ROOT / "examples" / "sessionize_events.sql"),
@@ -82,7 +85,7 @@ class ExampleSmokeTests(unittest.TestCase):
                 "--vars", json.dumps({"inactivity_seconds": 300}, sort_keys=True, ensure_ascii=True),
                 "--dry-run",
             ],
-        ]
+        )
         for command in warm_commands:
             warm = subprocess.run(
                 command, cwd=cls.cwd, env=warm_environment, capture_output=True,
@@ -112,6 +115,9 @@ class ExampleSmokeTests(unittest.TestCase):
                 encoding="utf-8", check=False, timeout=90,
             )
         result = self.results[key]
+        return self.checked_sql(result)
+
+    def checked_sql(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.endswith("\n"), repr(result.stdout))
         self.assertEqual(result.stdout, result.stdout.rstrip() + "\n")
@@ -124,13 +130,43 @@ class ExampleSmokeTests(unittest.TestCase):
         )
         return result.stdout
 
-    def assert_surrogate_key(self, sql, *, nulls_as_empty=False):
-        self.assertRegex(sql, r"(?i)to_hex\s*\(\s*md5\s*\(")
+    def render_template(self, name, adapter, interface, variables):
+        template = PROJECT_ROOT / "examples" / f"{name}.sql"
+        if interface == "sdk":
+            command = [
+                sys.executable, "-c",
+                "import sys; from pathlib import Path; from dbt_run_macro import render; "
+                f"sys.stdout.write(render(Path({str(template)!r}).read_text(encoding='utf-8'), "
+                f"[{HUB_PACKAGE!r}], {adapter!r}, vars={variables!r}))",
+            ]
+        else:
+            command = [
+                "dbt-run-macro", str(template), "--adapter", adapter, "--packages", HUB_PACKAGE,
+            ]
+            if variables is not None:
+                command.extend([
+                    "--vars", json.dumps(variables, sort_keys=True, ensure_ascii=True),
+                ])
+        result = subprocess.run(
+            command, cwd=self.cwd, env=self.environment, capture_output=True,
+            encoding="utf-8", check=False, timeout=90,
+        )
+        return self.checked_sql(result)
+
+    def assert_surrogate_key(self, sql, *, adapter="bigquery", nulls_as_empty=False):
+        string_type = "string" if adapter == "bigquery" else "TEXT"
+        if adapter == "bigquery":
+            self.assertRegex(sql, r"(?i)to_hex\s*\(\s*md5\s*\(")
+        else:
+            self.assertRegex(sql, r"(?i)md5\s*\(\s*cast\s*\(")
+            self.assertNotRegex(sql, r"(?i)to_hex\s*\(")
         for field in ("customer_id", "order_id"):
-            self.assertRegex(sql, rf"(?i)cast\s*\(\s*{field}\s+as\s+string\s*\)")
+            self.assertRegex(sql, rf"(?i)cast\s*\(\s*{field}\s+as\s+{string_type}\s*\)")
         if nulls_as_empty:
             self.assertNotIn("_dbt_utils_surrogate_key_null_", sql)
-            self.assertRegex(sql, r"(?i)coalesce\s*\(\s*cast\s*\(customer_id as string\), ''\)")
+            self.assertRegex(
+                sql, rf"(?i)coalesce\s*\(\s*cast\s*\(customer_id as {string_type}\), ''\)",
+            )
         else:
             self.assertIn("_dbt_utils_surrogate_key_null_", sql)
         self.assertIn("'-'", sql)
@@ -160,11 +196,16 @@ class ExampleSmokeTests(unittest.TestCase):
         self.assertRegex(compact, r"(?i)SELECT \* FROM result\s*$")
         self.assertNotIn("{{", sql)
 
-    def assert_combined(self, sql):
+    def assert_combined(self, sql, *, adapter="bigquery"):
         compact = normalized_sql(sql)
-        self.assertEqual(len(re.findall(r"(?i)to_hex\s*\(\s*md5\s*\(", sql)), 2)
-        self.assertEqual(len(re.findall(r"(?i)cast\s*\(\s*customer_id\s+as\s+string", sql)), 2)
-        self.assertEqual(len(re.findall(r"(?i)cast\s*\(\s*order_id\s+as\s+string", sql)), 1)
+        string_type = "string" if adapter == "bigquery" else "TEXT"
+        self.assertEqual(len(re.findall(r"(?i)\bmd5\s*\(", sql)), 2)
+        self.assertEqual(
+            len(re.findall(rf"(?i)cast\s*\(\s*customer_id\s+as\s+{string_type}", sql)), 2,
+        )
+        self.assertEqual(
+            len(re.findall(rf"(?i)cast\s*\(\s*order_id\s+as\s+{string_type}", sql)), 1,
+        )
         self.assertRegex(compact, r"(?i)\( revenue \) / nullif\( \( quantity \), 0\)")
         self.assertRegex(compact, r"(?i)as unit_revenue FROM orders WHERE quantity >= 0\s*$")
         self.assertIn("UNION ALL SELECT 1, 102, 20, 0", compact)
@@ -205,6 +246,24 @@ class ExampleSmokeTests(unittest.TestCase):
 
     def test_python_sessionize_events(self):
         self.assert_sessionize_events(self.render("sessionize_events", "py"))
+
+    def assert_adapter_templates(self, adapter):
+        for name, variables, assertion in (
+            ("generate_surrogate_key", None, self.assert_surrogate_key),
+            ("combined", {"minimum_quantity": 0}, self.assert_combined),
+        ):
+            with self.subTest(template=name, adapter=adapter):
+                sdk_sql = self.render_template(name, adapter, "sdk", variables)
+                cli_sql = self.render_template(name, adapter, "cli", variables)
+                assertion(sdk_sql, adapter=adapter)
+                assertion(cli_sql, adapter=adapter)
+                self.assertEqual(normalized_sql(sdk_sql), normalized_sql(cli_sql))
+
+    def test_snowflake_templates(self):
+        self.assert_adapter_templates("snowflake")
+
+    def test_duckdb_templates(self):
+        self.assert_adapter_templates("duckdb")
 
     def test_commit_pinned_public_git_source_without_hub_download(self):
         command = [

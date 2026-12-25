@@ -1,12 +1,15 @@
 # CLI and Python
 
 Install `dbt-run-macro`; import `render` from `dbt_run_macro`. The full `dbt`
-v2 distribution (`>=2.0.20,<2.1`) includes BigQuery support.
+v2 distribution (`>=2.0.20,<2.1`) includes the supported `bigquery`, `snowflake`,
+and `duckdb` adapters. No adapter extras, separate adapter Python packages, or
+warehouse credentials are needed; the tool supplies dummy offline profiles.
 Use a clean virtual environment rather than mixing `dbt`, `dbt-core`, or
 `dbt-oss` distributions.
 
 ```text
-dbt-run-macro model.sql --adapter bigquery [--packages PACKAGE [PACKAGE ...]]
+dbt-run-macro model.sql --adapter {bigquery,snowflake,duckdb}
+              [--packages PACKAGE [PACKAGE ...]]
               [--vars 'YAML mapping'] [--dry-run] [--no-cache] [--keep-project]
 ```
 
@@ -41,6 +44,12 @@ accepts a dictionary or `None`. CLI `--vars` accepts an inline YAML mapping,
 including JSON: `--vars '{"minimum_quantity": 0}'`. Omission supplies an empty
 mapping. Variables go to native dbt dependency resolution and compilation;
 there is no separate Python/Jinja render step.
+
+Pass `"snowflake"` or `"duckdb"` as the SDK's third argument, or select
+`--adapter snowflake` / `--adapter duckdb` in the CLI. This changes native
+dispatch, types, identifier quoting, Relations, and `target.type`. Handwritten
+SQL is not translated. Packages must support the selected adapter; the shipped
+sessionization demo remains BigQuery-only.
 
 An empty package list is valid for plain templates. SDK variables must use
 JSON-compatible values; integers must be between `-2**63` and `2**64 - 1`, and

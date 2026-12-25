@@ -54,21 +54,24 @@ def smoke_installed():
             encoding="utf-8",
         )
         sources = [{"local": str(fixture)}]
-        result = subprocess.run(
-            [
-                str(console), str(template), "--adapter", "bigquery",
-                "--packages", json.dumps(sources[0]), "--vars", '{"enabled":true}',
-            ],
-            cwd=temporary, env=env, capture_output=True, text=True, check=False,
-        )
-        if result.returncode or result.stdout.strip() != "SELECT 42 AS answer":
-            raise RuntimeError(f"Installed CLI smoke test failed:\n{result.stderr}\n{result.stdout}")
-        subprocess.run([
-            sys.executable, "-c", "from dbt_run_macro import render; "
-            f"assert render({template.read_text(encoding='utf-8')!r}, {sources!r}, "
-            "'bigquery', vars={'enabled': True}).strip() == 'SELECT 42 AS answer'",
-        ], cwd=temporary, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    print("Installed dbt v2 runtime, CLI, and Python API passed")
+        for adapter in ("bigquery", "snowflake", "duckdb"):
+            result = subprocess.run(
+                [
+                    str(console), str(template), "--adapter", adapter,
+                    "--packages", json.dumps(sources[0]), "--vars", '{"enabled":true}',
+                ],
+                cwd=temporary, env=env, capture_output=True, text=True, check=False,
+            )
+            if result.returncode or result.stdout.strip() != "SELECT 42 AS answer":
+                raise RuntimeError(
+                    f"Installed {adapter} CLI smoke test failed:\n{result.stderr}\n{result.stdout}"
+                )
+            subprocess.run([
+                sys.executable, "-c", "from dbt_run_macro import render; "
+                f"assert render({template.read_text(encoding='utf-8')!r}, {sources!r}, "
+                f"{adapter!r}, vars={{'enabled': True}}).strip() == 'SELECT 42 AS answer'",
+            ], cwd=temporary, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    print("Installed dbt v2 runtime, CLI, and Python API passed for bigquery, snowflake, and duckdb")
 
 
 def check_source_examples(artifact: Path):

@@ -35,7 +35,7 @@ SELECT * FROM {{ events }}
 
 The object can be passed directly to a macro expecting a native Relation.
 Constructing it does not issue a warehouse request. Quoting and available
-properties follow dbt's BigQuery Relation behavior; catalog-dependent macros
+properties follow dbt's selected adapter behavior; catalog-dependent macros
 remain unsupported.
 
 The template owns all SQL composition. It can use native `var()` values,

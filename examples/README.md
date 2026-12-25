@@ -2,7 +2,9 @@
 
 Each demo passes a complete SQL template and package list to `render`. Python
 calls the SDK; shell scripts invoke the actual CLI with inline `--packages`
-arguments. All input rows are inline, and BigQuery is the selected adapter.
+arguments. All input rows are inline. The scripts default to BigQuery; the
+surrogate-key and combined SQL templates can also be rendered for Snowflake
+and DuckDB as shown below. The sessionization package supports BigQuery only.
 
 The first three demos use `dbt-labs/dbt_utils@1.4.1` from dbt Hub. The fourth
 uses [dbt-event-patterns at Git tag `0.1.0`](https://github.com/datooine/dbt-event-patterns/tree/0.1.0)
@@ -149,6 +151,32 @@ Shortened commit hashes are not expanded.
 For source options such as `subdirectory`, use a native dictionary in the SDK
 or quote the equivalent JSON object as a single `--packages` argument.
 
+## Render the same template for other adapters
+
+Reuse the surrogate-key or combined template with `snowflake` or `duckdb`:
+
+```python
+from pathlib import Path
+from dbt_run_macro import render
+
+template = Path("examples/generate_surrogate_key.sql").read_text(encoding="utf-8")
+snowflake_sql = render(template, ["dbt-labs/dbt_utils@1.4.1"], "snowflake")
+duckdb_sql = render(template, ["dbt-labs/dbt_utils@1.4.1"], "duckdb")
+```
+
+```sh
+dbt-run-macro examples/generate_surrogate_key.sql --adapter snowflake \
+  --packages dbt-labs/dbt_utils@1.4.1
+dbt-run-macro examples/generate_surrogate_key.sql --adapter duckdb \
+  --packages dbt-labs/dbt_utils@1.4.1
+```
+
+The adapter selects native macro dispatch, generated types, identifier quoting,
+Relations, and `target.type`. Handwritten SQL is not translated. These two
+templates use portable input SQL, so no adapter-specific copy is needed.
+The event-sessionization macro remains BigQuery-only. All adapters use dummy
+offline profiles; no adapter extras or warehouse credentials are needed.
+
 ## Run the real-package smoke tests
 
 ```sh
@@ -161,9 +189,12 @@ snapshots online using each demo's variables, then renders all four through
 Python and the CLI from outside the checkout with native IPv4/IPv6 socket
 creation blocked by the Linux test guard. It checks generated SQL, repeated
 calls, native variables, ordinary CTE composition, and SDK/CLI agreement.
+The same suite also renders the surrogate-key and combined templates for
+Snowflake and DuckDB through both the SDK and CLI, checking native hash/type
+SQL and matching output.
 
 A separate case fetches dbt-utils directly from public Git at commit
 `49b932cb1f6fd0f7dfbf9048512db6415f570b20` (the 1.4.1 tag), then compiles from
 that cached source with networking blocked and the package-internal
 `surrogate_key_treat_nulls_as_empty_strings` variable enabled. No smoke test
-executes SQL against BigQuery.
+executes SQL against a database.

@@ -23,9 +23,10 @@ their native dbt package-qualified names, such as
 `dbt_utils.generate_surrogate_key(...)`. dbt renders the supplied SQL/Jinja;
 there is no separate Python/Jinja rendering pass.
 
-These examples use the public package `dbt-labs/dbt_utils@1.4.1` with BigQuery.
-They compile SQL without executing it or requiring warehouse credentials.
-Initial package downloads may require network access.
+The first examples use the public package `dbt-labs/dbt_utils@1.4.1` with
+BigQuery. Later examples cover Git packages, Snowflake, and DuckDB. They compile
+SQL without executing it or requiring warehouse credentials. Initial package
+downloads may require network access.
 
 ### Generate surrogate keys inside a SELECT
 
@@ -212,12 +213,39 @@ last two form another; an exact five-minute gap stays in the same session.
 Its optional warehouse-backed column-collision validation remains disabled.
 The [runnable sessionization demo](examples/sessionize_events.sql) selects the
 output columns explicitly. These commands compile SQL without executing it.
+This package's sessionization macro supports BigQuery only.
+
+### Render for Snowflake or DuckDB
+
+Select `snowflake` or `duckdb` to use that adapter's native macro dispatch,
+types, and identifier quoting. The surrogate-key and combined templates use
+portable input SQL, so the same files can be rendered for either adapter:
+
+```python
+from pathlib import Path
+from dbt_run_macro import render
+
+template = Path("examples/generate_surrogate_key.sql").read_text(encoding="utf-8")
+snowflake_sql = render(template, ["dbt-labs/dbt_utils@1.4.1"], "snowflake")
+duckdb_sql = render(template, ["dbt-labs/dbt_utils@1.4.1"], "duckdb")
+```
+
+```sh
+dbt-run-macro examples/generate_surrogate_key.sql --adapter snowflake \
+  --packages dbt-labs/dbt_utils@1.4.1 > surrogate_keys_snowflake.sql
+dbt-run-macro examples/generate_surrogate_key.sql --adapter duckdb \
+  --packages dbt-labs/dbt_utils@1.4.1 > surrogate_keys_duckdb.sql
+```
+
+The selected adapter compiles macros; it does not translate handwritten SQL.
+Use packages and template SQL that support your target adapter.
 
 ## Requirements
 
 Requires Python 3.11+ and the full `dbt` v2 distribution (`>=2.0.20,<2.1`),
-installed as a dependency. BigQuery is the supported adapter and is included
-with `dbt`; a separate `dbt-bigquery` Python package is not required.
+installed as a dependency. Supported adapters are `bigquery`, `snowflake`, and
+`duckdb`; their implementations are included with `dbt`. No adapter extras,
+separate adapter Python packages, or warehouse credentials are required.
 Install `dbt-run-macro`. The command is `dbt-run-macro`; the Python import is
 `dbt_run_macro`.
 
@@ -232,7 +260,8 @@ native `var()` for application parameters.
 ## CLI reference
 
 ```text
-dbt-run-macro model.sql --adapter bigquery [--packages PACKAGE [PACKAGE ...]]
+dbt-run-macro model.sql --adapter {bigquery,snowflake,duckdb}
+              [--packages PACKAGE [PACKAGE ...]]
               [--vars 'YAML mapping'] [--dry-run] [--no-cache] [--keep-project]
 ```
 
@@ -242,6 +271,7 @@ objects. Repeat the flag to add more entries, or omit it for plain SQL/Jinja.
 `--vars` accepts an inline YAML mapping, including JSON, and defaults to an
 empty mapping. Relative template and local dependency paths resolve from the
 caller's working directory.
+`--adapter` is required and accepts `bigquery`, `snowflake`, or `duckdb`.
 
 ```sh
 dbt-run-macro model.sql --adapter bigquery \
@@ -348,8 +378,9 @@ There is no preprocessing of the SQL template or automatic query wrapping.
 `--adapter` selects dbt's compilation context: dispatched macro implementations,
 identifier quoting, native Relations, and `target.type`. Handwritten SQL remains
 as supplied; dbt does not translate it into another warehouse's SQL dialect.
-Writing Snowflake SQL in the template does not switch the adapter. BigQuery is
-currently the only adapter registered and tested by this package.
+Writing Snowflake SQL in the template does not switch the adapter; select
+`snowflake` explicitly. Packages and their dispatched macros must support the
+chosen adapter. The shipped event-sessionization package supports BigQuery only.
 
 A macro accepting a relation-like identifier can receive a string such as
 `'updates'`. If a macro requires a native Relation and its properties, construct
@@ -370,9 +401,11 @@ its native dbt interface.
 
 Each call creates a disposable dbt project, installs or restores its dependency
 tree, writes the supplied template as a model, and compiles it in a separate
-worker. The dummy BigQuery profile requires no warehouse credentials. Warehouse
-introspection and SQL static analysis are disabled; SQL is not checked against
-BigQuery and is never executed or materialized.
+worker. Each adapter receives a dummy offline profile; DuckDB's profile
+deliberately prevents opening a database. No caller warehouse profile or
+credentials are required. Warehouse introspection and SQL static analysis are
+disabled; SQL is not checked against
+the target database and is never executed or materialized.
 
 Package downloads can require network access. Cached dependencies or a fully
 local dependency tree permit offline package resolution. Linux tests block native
@@ -434,13 +467,16 @@ dbt-utils directly from public Git at commit
 `49b932cb1f6fd0f7dfbf9048512db6415f570b20`, bypassing Hub downloads, then compile
 with native networking blocked and a package-internal dbt variable enabled.
 They check compiled SQL and SDK/CLI agreement without executing statements.
+Additional real-package cases render the same surrogate-key and combined
+templates for Snowflake and DuckDB through both the SDK and CLI.
 
 CI configures Python 3.11–3.13 on Linux, Python 3.12 on Windows/macOS, and a
 separate Ubuntu/Python 3.12 example smoke job. The source distribution includes
 examples and their SQL templates, fixtures, tests, scripts, and Agent
 Skills documentation. Distribution checks install wheel and source artifacts in
 clean environments, run SDK/CLI calls outside the checkout, and verify that
-example files are present in the source archive.
+example files are present in the source archive. Installed SDK/CLI checks cover
+all three supported adapters.
 
 `scripts/benchmark.py` measures a fresh dependency cache and warm template
 renders separately using a temporary local Git fixture. Each call starts a new

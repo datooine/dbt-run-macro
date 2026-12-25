@@ -5,7 +5,10 @@ description: Compile SQL/Jinja templates using native package-qualified dbt macr
 
 Use `dbt-run-macro` to compile a complete SQL/Jinja template with package
 dependencies. Import `render` from `dbt_run_macro`, or use the `dbt-run-macro`
-CLI. BigQuery and the full `dbt` v2 engine (`>=2.0.20,<2.1`) are supported.
+CLI. Supported adapters are `bigquery`, `snowflake`, and `duckdb`, bundled with
+the full `dbt` v2 engine (`>=2.0.20,<2.1`). No adapter extras or separate adapter
+Python packages are needed. Dummy offline profiles require no warehouse
+credentials.
 Use a clean environment when migrating from another dbt engine; mixed
 `dbt-core`/`dbt-oss` installations share namespace files and are rejected.
 
@@ -15,6 +18,11 @@ and adapter requirements. Use native package-qualified calls such as
 can call several macros or repeat calls with different arguments. List each
 package source in `packages`; repeated sources are deduplicated and resolved
 together with their transitive dependencies.
+
+Choose `adapter` explicitly. It controls native dispatch, macro-generated types,
+identifier quoting, Relations, and `target.type`; handwritten SQL is not
+translated. Select packages and SQL that support that adapter. The shipped
+dbt-event-patterns sessionization demo supports BigQuery only.
 
 - Read [CLI and Python](references/cli.md) for the API, inline package arguments,
   native `--vars` mapping, output contracts, and troubleshooting controls.

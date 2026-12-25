@@ -18,6 +18,12 @@ loops, filters, and conditionals. Macro return values retain their Jinja types.
 The supplied template becomes the model unchanged; there is no separate Python
 or Jinja rendering pass.
 
+Select `bigquery`, `snowflake`, or `duckdb` explicitly. The adapter determines
+native macro dispatch, generated types, quoting, Relations, and `target.type`.
+Handwritten SQL stays as supplied; it is not translated between SQL dialects.
+The surrogate-key and combined examples use portable input SQL, while the
+dbt-event-patterns sessionization macro supports BigQuery only.
+
 ## Native variables
 
 Pass `vars={"minimum_quantity": 0}` through the SDK or

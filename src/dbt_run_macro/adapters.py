@@ -26,12 +26,39 @@ ADAPTERS = {
             "threads": 1,
         },
     ),
+    "snowflake": Adapter(
+        output={
+            "type": "snowflake",
+            "account": "dbt-run-macro-offline",
+            "user": "dbt_run_macro_offline",
+            "password": "dbt-run-macro-offline-placeholder",
+            "authenticator": "snowflake",
+            "database": "DBT_RUN_MACRO_OFFLINE",
+            "schema": "DBT_RUN_MACRO_OFFLINE",
+            "warehouse": "DBT_RUN_MACRO_OFFLINE",
+            "role": "PUBLIC",
+            "threads": 1,
+        },
+    ),
+    "duckdb": Adapter(
+        output={
+            "type": "duckdb",
+            # DuckDB permits run_query even with --no-introspect. The worker
+            # writes profiles.yml as a regular file before invoking dbt, so
+            # this path can never open a database, including on Windows.
+            # Pure SQL compilation does not need a database connection.
+            "path": "profiles.yml/dbt_run_macro_offline.duckdb",
+            "threads": 1,
+        },
+    ),
 }
 
 
 def get_adapter(name: str) -> Adapter:
     if not isinstance(name, str) or name not in ADAPTERS:
-        raise ValueError(f"Unsupported adapter {name!r}; v0.1 supports bigquery.")
+        raise ValueError(
+            f"Unsupported adapter {name!r}; supported adapters: {', '.join(ADAPTERS)}."
+        )
     return ADAPTERS[name]
 
 

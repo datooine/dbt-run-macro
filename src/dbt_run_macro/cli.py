@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .adapters import ADAPTERS
 from .api import _render
 
 
@@ -17,7 +18,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("template", type=Path, help="SQL/Jinja template file")
-    parser.add_argument("--adapter", required=True, help="Adapter name (bigquery in v0.1)")
+    parser.add_argument(
+        "--adapter", required=True, choices=tuple(ADAPTERS),
+        help="dbt adapter used for SQL generation",
+    )
     parser.add_argument(
         "--packages", nargs="+", action="extend", default=[], metavar="PACKAGE",
         help="Inline Hub/Git references or quoted JSON dependency objects; repeatable",

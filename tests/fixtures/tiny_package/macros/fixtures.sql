@@ -122,3 +122,11 @@ SELECT COUNT(*) AS n FROM {{ relation }}
 {% macro bigquery__optional_catalog_impl(relation) %}
 {{ return(fixture_macros.optional_catalog(relation)) }}
 {% endmacro %}
+
+{% macro adapter_probe(label) %}
+{{ return(adapter.dispatch('adapter_probe_impl', 'fixture_macros')(label)) }}
+{% endmacro %}
+{% macro default__adapter_probe_impl(label) %}{{ return('default:' ~ label) }}{% endmacro %}
+{% macro bigquery__adapter_probe_impl(label) %}{{ return('bigquery:' ~ label) }}{% endmacro %}
+{% macro snowflake__adapter_probe_impl(label) %}{{ return('snowflake:' ~ label) }}{% endmacro %}
+{% macro duckdb__adapter_probe_impl(label) %}{{ return('duckdb:' ~ label) }}{% endmacro %}
