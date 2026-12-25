@@ -52,7 +52,6 @@ requires-dist = [
     { name = "platformdirs", specifier = ">=4,<5" },
     { name = "pyyaml", specifier = ">=6,<7" },
 ]
-provides-extras = ["bigquery"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "ruff", specifier = ">=0.14,<0.15" }]

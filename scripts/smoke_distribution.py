@@ -29,7 +29,7 @@ def smoke_installed():
             "installed = {item.metadata['Name'].lower() for item in distributions()}; "
             "assert installed.isdisjoint({'dbt-core', 'dbt-oss', 'dbt-bigquery', 'dbt-adapters', "
             "'dbt-common'}), f'Legacy dbt distributions installed: {installed}'; "
-            "assert 'bigquery' in package.metadata.get_all('Provides-Extra', []); "
+            "assert not package.metadata.get_all('Provides-Extra', []); "
             "requirements = [Requirement(item) for item in package.requires or ()]; "
             "assert any(item.name == 'dbt' and not item.marker and "
             "item.specifier == SpecifierSet('>=2.0.20,<2.1') for item in requirements); "
@@ -105,9 +105,6 @@ def smoke_distributions(directory: Path, constraints: Path | None, environment_r
                 "Scripts/python.exe" if os.name == "nt" else "bin/python"
             )
             requirement = str(artifact.resolve())
-            # The wheel exercises a plain install; the sdist exercises the legacy extra alias.
-            if artifact.name.endswith(".tar.gz"):
-                requirement += "[bigquery]"
             command = ["uv", "pip", "install", "--python", str(python)]
             if constraints is not None:
                 command.extend(["--constraint", str(constraints.resolve())])

@@ -2,8 +2,8 @@
 
 Install `dbt-run-macro`; import `render` from `dbt_run_macro`. The full `dbt`
 v2 distribution (`>=2.0.20,<2.1`) includes BigQuery support.
-`dbt-run-macro[bigquery]` remains accepted. Use a clean virtual environment
-rather than mixing `dbt`, `dbt-core`, or `dbt-oss` distributions.
+Use a clean virtual environment rather than mixing `dbt`, `dbt-core`, or
+`dbt-oss` distributions.
 
 ```text
 dbt-run-macro model.sql --adapter bigquery [--packages PACKAGE [PACKAGE ...]]

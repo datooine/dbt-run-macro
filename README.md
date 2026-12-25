@@ -218,8 +218,8 @@ output columns explicitly. These commands compile SQL without executing it.
 Requires Python 3.11+ and the full `dbt` v2 distribution (`>=2.0.20,<2.1`),
 installed as a dependency. BigQuery is the supported adapter and is included
 with `dbt`; a separate `dbt-bigquery` Python package is not required.
-`dbt-run-macro[bigquery]` remains an accepted installation form. The command
-is `dbt-run-macro`; the Python import is `dbt_run_macro`.
+Install `dbt-run-macro`. The command is `dbt-run-macro`; the Python import is
+`dbt_run_macro`.
 
 Use a clean virtual environment when migrating from dbt Core 1.x or `dbt-oss`.
 Those distributions share namespace files with `dbt`; mixed engine
@@ -344,6 +344,12 @@ compatible; do not assume Hub-specific compatibility downloads apply to them.
 The supplied SQL/Jinja becomes the dbt model unchanged. Use ordinary CTEs,
 subqueries, local Jinja variables, loops, and package-qualified macro calls.
 There is no preprocessing of the SQL template or automatic query wrapping.
+
+`--adapter` selects dbt's compilation context: dispatched macro implementations,
+identifier quoting, native Relations, and `target.type`. Handwritten SQL remains
+as supplied; dbt does not translate it into another warehouse's SQL dialect.
+Writing Snowflake SQL in the template does not switch the adapter. BigQuery is
+currently the only adapter registered and tested by this package.
 
 A macro accepting a relation-like identifier can receive a string such as
 `'updates'`. If a macro requires a native Relation and its properties, construct

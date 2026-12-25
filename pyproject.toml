@@ -25,9 +25,6 @@ classifiers = [
   "Operating System :: OS Independent",
 ]
 
-[project.optional-dependencies]
-bigquery = []
-
 [project.scripts]
 dbt-run-macro = "dbt_run_macro.cli:main"
 
