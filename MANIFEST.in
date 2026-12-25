@@ -1,6 +1,6 @@
 include uv.lock
 include dbt-invoke-spec.md
 recursive-include scripts *.py
-recursive-include examples *.py *.sh *.sql *.md *.json
+recursive-include examples *.py *.sh *.sql *.md
 recursive-include skills *.md
 recursive-include tests *.py *.sql *.yml

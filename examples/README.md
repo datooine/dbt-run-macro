@@ -1,10 +1,13 @@
 # Runnable SQL template examples
 
-Each demo passes a complete SQL template and package list to `render`. Templates
-call native `dbt_utils.*` macros from the real public package
-`dbt-labs/dbt_utils@1.4.1`, pinned to a v2-compatible release, with BigQuery.
-Python calls the SDK; shell scripts invoke the actual CLI. All input rows are
-inline, and [packages.json](packages.json) is shared by the three CLI demos.
+Each demo passes a complete SQL template and package list to `render`. Python
+calls the SDK; shell scripts invoke the actual CLI with inline `--packages`
+arguments. All input rows are inline, and BigQuery is the selected adapter.
+
+The first three demos use `dbt-labs/dbt_utils@1.4.1` from dbt Hub. The fourth
+uses [dbt-event-patterns at Git tag `0.1.0`](https://github.com/datooine/dbt-event-patterns/tree/0.1.0)
+directly, without a Hub dependency. Both forms call macros through their native
+package namespaces.
 
 The scripts compile SQL without executing it or requiring warehouse credentials.
 SQL goes to stdout and diagnostics go to stderr. Resolving the package initially
@@ -26,6 +29,9 @@ uv run --locked sh examples/deduplicate.sh > deduplicated_cli.sql
 
 uv run --locked python examples/combined.py > combined.sql
 uv run --locked sh examples/combined.sh > combined_cli.sql
+
+uv run --locked python examples/sessionize_events.py > sessionized.sql
+uv run --locked sh examples/sessionize_events.sh > sessionized_cli.sql
 ```
 
 Remove redirections to display SQL in the terminal. With `dbt-run-macro`
@@ -53,11 +59,11 @@ inside a `SELECT`. That macro returns a SQL expression, so the template also
 supplies inline orders, output columns, and the column name.
 
 Python passes the template's source text and package list to `render`. The CLI
-reads the template and shared package list from files:
+reads the template file and takes package references inline:
 
 ```sh
 dbt-run-macro examples/generate_surrogate_key.sql --adapter bigquery \
-  --packages examples/packages.json
+  --packages dbt-labs/dbt_utils@1.4.1
 ```
 
 ## Deduplicate customer updates
@@ -88,7 +94,7 @@ the template:
 
 ```sh
 dbt-run-macro examples/deduplicate.sql --adapter bigquery \
-  --packages examples/packages.json
+  --packages dbt-labs/dbt_utils@1.4.1
 ```
 
 ## Combine macros and pass dbt variables
@@ -102,7 +108,7 @@ the CLI passes the same value using native dbt syntax:
 
 ```sh
 dbt-run-macro examples/combined.sql --adapter bigquery \
-  --packages examples/packages.json --vars '{"minimum_quantity": 0}'
+  --packages dbt-labs/dbt_utils@1.4.1 --vars '{"minimum_quantity": 0}'
 ```
 
 `--vars` takes an inline YAML mapping; JSON mappings also work. Omitting the
@@ -111,6 +117,38 @@ without a default produces dbt's compilation error. Variables are passed to
 both dependency resolution and compilation, including package-internal
 `var()` calls. There is no separate Python/Jinja rendering pass.
 
+## Sessionize events using a Git package
+
+[Python](sessionize_events.py), [shell](sessionize_events.sh),
+[SQL template](sessionize_events.sql).
+
+The template supplies five events in an ordinary `events` CTE and places the
+query returned by `dbt_event_patterns.sessionize_events` in a `sessionized` CTE.
+Its inactivity threshold comes from `var('inactivity_seconds', 300)`.
+
+The SDK lists
+`"git+https://github.com/datooine/dbt-event-patterns.git@0.1.0"` in `packages`
+and passes `vars={"inactivity_seconds": 300}`. The CLI uses the same Git tag and
+variable directly:
+
+```sh
+dbt-run-macro examples/sessionize_events.sql --adapter bigquery \
+  --packages git+https://github.com/datooine/dbt-event-patterns.git@0.1.0 \
+  --vars '{"inactivity_seconds": 300}'
+```
+
+The first three events form one session and the last two form another. A gap
+exactly equal to the threshold stays in the existing session; a larger gap
+starts another. The macro preserves input columns and adds session ID,
+timestamps, counts, and event positions. Its optional warehouse-backed column
+collision check remains disabled. Input column names must avoid the output
+names and the package's reserved `__dep_` prefix.
+
+Git packages require Git on `PATH`. Use an explicit tag or full commit SHA.
+Shortened commit hashes are not expanded.
+For source options such as `subdirectory`, use a native dictionary in the SDK
+or quote the equivalent JSON object as a single `--packages` argument.
+
 ## Run the real-package smoke tests
 
 ```sh
@@ -118,8 +156,8 @@ uv run --locked python -m unittest discover -s tests/smoke -v
 ```
 
 The [smoke suite](../tests/smoke/test_examples.py) is separate from the default
-local-fixture suite. Its Ubuntu/Python 3.12 CI job warms the Hub dependency
-snapshots online using each demo's variables, then renders all three through
+local-fixture suite. Its Ubuntu/Python 3.12 CI job warms Hub and Git dependency
+snapshots online using each demo's variables, then renders all four through
 Python and the CLI from outside the checkout with native IPv4/IPv6 socket
 creation blocked by the Linux test guard. It checks generated SQL, repeated
 calls, native variables, ordinary CTE composition, and SDK/CLI agreement.

@@ -64,21 +64,14 @@ contains SQL column expressions directly in the template.
 
 **CLI**
 
-Save the dependency list as `packages.json`:
-
-```json
-[
-  "dbt-labs/dbt_utils@1.4.1"
-]
-```
-
 ```sh
 dbt-run-macro generate_surrogate_key.sql --adapter bigquery \
-  --packages packages.json > surrogate_keys.sql
+  --packages dbt-labs/dbt_utils@1.4.1 > surrogate_keys.sql
 ```
 
-The CLI reads the SQL template and package list from files. The generated SQL
-contains the enclosing `SELECT` with the hash expression in `surrogate_key`.
+The CLI reads the SQL template from a file and takes package references inline.
+The generated SQL contains the enclosing `SELECT` with the hash expression in
+`surrogate_key`.
 
 ### Deduplicate customer updates with ordinary SQL CTEs
 
@@ -117,11 +110,9 @@ print(sql, end="")
 
 **CLI**
 
-Reuse the same `packages.json`:
-
 ```sh
 dbt-run-macro deduplicate.sql --adapter bigquery \
-  --packages packages.json > deduplicated.sql
+  --packages dbt-labs/dbt_utils@1.4.1 > deduplicated.sql
 ```
 
 `relation='updates'` passes the CTE name to the macro as a string. The template
@@ -156,13 +147,71 @@ also be run through the CLI:
 
 ```sh
 dbt-run-macro examples/combined.sql --adapter bigquery \
-  --packages examples/packages.json --vars '{minimum_quantity: 0}' > combined.sql
+  --packages dbt-labs/dbt_utils@1.4.1 --vars '{minimum_quantity: 0}' > combined.sql
 ```
 
 `--vars` takes an inline YAML mapping using dbt's syntax; JSON mappings such as
 `--vars '{"minimum_quantity": 0}'` also work. The
-[runnable examples](examples/README.md) include all three demos as Python and
+[runnable examples](examples/README.md) include these demos as Python and
 shell scripts.
+
+### Sessionize events with a Git package outside Hub
+
+Packages do not have to come from dbt Hub. This example uses
+[`datooine/dbt-event-patterns` at tag `0.1.0`](https://github.com/datooine/dbt-event-patterns/tree/0.1.0)
+and calls its native `dbt_event_patterns.sessionize_events` macro. Save this as
+`sessionize_events.sql`:
+
+```sql
+WITH events AS (
+    SELECT 'a' AS event_id, 'user_1' AS user_id, TIMESTAMP('2026-01-01 10:00:00+00') AS event_at
+    UNION ALL SELECT 'b', 'user_1', TIMESTAMP('2026-01-01 10:03:00+00')
+    UNION ALL SELECT 'c', 'user_1', TIMESTAMP('2026-01-01 10:08:00+00')
+    UNION ALL SELECT 'd', 'user_1', TIMESTAMP('2026-01-01 10:14:00+00')
+    UNION ALL SELECT 'e', 'user_1', TIMESTAMP('2026-01-01 10:16:00+00')
+),
+sessionized AS (
+    {{ dbt_event_patterns.sessionize_events(
+        relation='events',
+        event_ts='event_at',
+        partition_by=['user_id'],
+        inactivity_seconds=var('inactivity_seconds', 300),
+        tie_breaker=['event_id']
+    ) }}
+)
+SELECT * FROM sessionized
+ORDER BY user_id, event_at, event_id
+```
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from dbt_run_macro import render
+
+sql = render(
+    Path("sessionize_events.sql").read_text(encoding="utf-8"),
+    ["git+https://github.com/datooine/dbt-event-patterns.git@0.1.0"],
+    "bigquery",
+    vars={"inactivity_seconds": 300},
+)
+print(sql, end="")
+```
+
+**CLI**
+
+```sh
+dbt-run-macro sessionize_events.sql --adapter bigquery \
+  --packages git+https://github.com/datooine/dbt-event-patterns.git@0.1.0 \
+  --vars '{"inactivity_seconds": 300}' > sessionized.sql
+```
+
+The macro adds session IDs, start/end timestamps, counts, and event positions.
+With a five-minute threshold, the first three events form one session and the
+last two form another; an exact five-minute gap stays in the same session.
+Its optional warehouse-backed column-collision validation remains disabled.
+The [runnable sessionization demo](examples/sessionize_events.sql) selects the
+output columns explicitly. These commands compile SQL without executing it.
 
 ## Requirements
 
@@ -183,15 +232,22 @@ native `var()` for application parameters.
 ## CLI reference
 
 ```text
-dbt-run-macro model.sql --adapter bigquery --packages packages.json
+dbt-run-macro model.sql --adapter bigquery [--packages PACKAGE [PACKAGE ...]]
               [--vars 'YAML mapping'] [--dry-run] [--no-cache] [--keep-project]
 ```
 
-The SQL input is a template file. `--packages` reads a JSON array of Hub
-references or native dependency objects. `--vars` accepts an inline YAML
-mapping, including JSON, and defaults to an empty mapping. Relative template,
-package file, and local dependency paths resolve from the caller's working
-directory.
+The SQL input is a template file. `--packages` takes one or more inline Hub
+references, `git+URL@revision` references, or quoted native JSON dependency
+objects. Repeat the flag to add more entries, or omit it for plain SQL/Jinja.
+`--vars` accepts an inline YAML mapping, including JSON, and defaults to an
+empty mapping. Relative template and local dependency paths resolve from the
+caller's working directory.
+
+```sh
+dbt-run-macro model.sql --adapter bigquery \
+  --packages dbt-labs/dbt_utils@1.4.1 \
+             git+https://github.com/datooine/dbt-event-patterns.git@0.1.0
+```
 
 Successful stdout contains only compiled SQL and a trailing newline. dbt logs,
 macro `log()`/`print()` output, errors, and retained project paths go to stderr.
@@ -239,13 +295,15 @@ template and package macros control how values are used.
 
 ## Package sources
 
-Each package entry accepts Hub shorthand or a native dependency object using
-dbt's `packages.yml` fields:
+Each package entry accepts Hub shorthand, Git shorthand, or a native dependency
+object using dbt's `packages.yml` fields. The SDK takes a list; each CLI entry
+is an inline argument, with native JSON objects quoted as one argument:
 
 | Source | Package entry |
 | --- | --- |
 | dbt Hub shorthand | `"dbt-labs/dbt_utils@1.4.1"` |
 | dbt Hub object | `{"package":"dbt-labs/dbt_utils","version":"1.4.1"}` |
+| Git shorthand | `"git+https://github.com/datooine/dbt-event-patterns.git@0.1.0"` |
 | Git, including repositories outside Hub | `{"git":"https://github.com/owner/repo.git","revision":"v1.0.0"}` |
 | Git subdirectory | `{"git":"https://github.com/owner/repo.git","revision":"COMMIT_SHA","subdirectory":"dbt"}` |
 | Local project | `{"local":"/path/to/dbt-package"}` |
@@ -253,8 +311,16 @@ dbt's `packages.yml` fields:
 
 `owner/package@version` always means a Hub dependency; it does not guess whether
 a GitHub repository exists. Hub versions and Git revisions are required. Prefer
-exact versions or full commit SHAs. Git branches and moved tags remain frozen
+exact Hub versions and explicit Git tags or full commit SHAs. Shortened commit
+hashes are not expanded. Git branches and moved tags remain frozen
 in a cached snapshot until fresh resolution with `--no-cache`.
+
+Use a native JSON object for options such as a Git subdirectory:
+
+```sh
+dbt-run-macro model.sql --adapter bigquery \
+  --packages '{"git":"https://github.com/owner/repo.git","revision":"v1.0.0","subdirectory":"dbt"}'
+```
 
 Git dependencies require Git on `PATH`; subdirectory sparse checkout requires
 Git 2.26 or newer. The repository must contain `dbt_project.yml` at its root or
@@ -310,8 +376,11 @@ socket interception; that guard does not establish native offline behavior there
 Macros using `run_query`, catalog introspection, warehouse-dependent adapter
 methods, or operational side effects are unsupported. A conservative check of
 the model and reachable macro dependencies rejects known catalog access and
-dynamic adapter method lookup, including in inactive branches. Calls to methods
-with catalog names are also rejected on object receivers. SQL-generating package
+dynamic adapter method lookup. A catalog branch proven inactive from literal
+arguments or simple static predicates can pass. Conditions requiring native
+`var()` evaluation remain unknown and are checked conservatively.
+Calls to methods with catalog names are also rejected on object receivers.
+SQL-generating package
 macro functions with those names remain allowed. Unrelated package macros do
 not block rendering. This compatibility check is not an execution sandbox;
 templates and package code are trusted inputs.
@@ -351,9 +420,10 @@ uv run --locked python scripts/benchmark.py
 ```
 
 The default test suite uses local fixtures. The separate
-[real-package smoke tests](tests/smoke/test_examples.py) warm the pinned Hub
-package online with a dry run, then render three shipped demos through Python
-and the actual CLI with native network access blocked on Linux. They also fetch
+[real-package smoke tests](tests/smoke/test_examples.py) warm pinned packages
+online with dry runs, then render four shipped demos through Python and the
+actual CLI with native network access blocked on Linux. The sessionization
+demo fetches dbt-event-patterns directly from Git at tag `0.1.0`. They also fetch
 dbt-utils directly from public Git at commit
 `49b932cb1f6fd0f7dfbf9048512db6415f570b20`, bypassing Hub downloads, then compile
 with native networking blocked and a package-internal dbt variable enabled.
@@ -361,7 +431,7 @@ They check compiled SQL and SDK/CLI agreement without executing statements.
 
 CI configures Python 3.11–3.13 on Linux, Python 3.12 on Windows/macOS, and a
 separate Ubuntu/Python 3.12 example smoke job. The source distribution includes
-examples and their SQL/package JSON inputs, fixtures, tests, scripts, and Agent
+examples and their SQL templates, fixtures, tests, scripts, and Agent
 Skills documentation. Distribution checks install wheel and source artifacts in
 clean environments, run SDK/CLI calls outside the checkout, and verify that
 example files are present in the source archive.

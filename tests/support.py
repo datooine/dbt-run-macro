@@ -10,7 +10,6 @@ SECOND_FIXTURE = FIXTURE.parent / "second_package"
 SECOND_SOURCE = {"local": str(SECOND_FIXTURE.resolve())}
 
 
-
 def offline_environment(root: Path) -> dict:
     return {
         "DBT_RUN_MACRO_TEST_OFFLINE": "1",
@@ -26,7 +25,7 @@ def offline_environment(root: Path) -> dict:
     }
 
 
-def git_package(root: Path, *, subdirectory=None, checkout_name="git-fixture") -> dict:
+def git_package(root: Path, *, subdirectory=None, checkout_name="git-fixture", tag=None) -> dict:
     checkout = root / checkout_name
     destination = checkout / subdirectory if subdirectory else checkout
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -39,6 +38,8 @@ def git_package(root: Path, *, subdirectory=None, checkout_name="git-fixture") -
         ["commit", "-m", "Fixture macros"],
     ):
         subprocess.run(["git", *command], cwd=checkout, env=env, check=True, capture_output=True)
+    if tag is not None:
+        subprocess.run(["git", "tag", tag], cwd=checkout, env=env, check=True, capture_output=True)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, env=env).decode().strip()
     entry = {"git": checkout.as_uri(), "revision": revision}
     if subdirectory:

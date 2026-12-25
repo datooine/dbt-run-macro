@@ -24,6 +24,8 @@ GIT_SOURCE = {
     "git": "https://github.com/dbt-labs/dbt-utils.git",
     "revision": "49b932cb1f6fd0f7dfbf9048512db6415f570b20",
 }
+HUB_PACKAGE = "dbt-labs/dbt_utils@1.4.1"
+SESSIONIZE_PACKAGE = "git+https://github.com/datooine/dbt-event-patterns.git@0.1.0"
 
 
 def normalized_sql(sql):
@@ -48,7 +50,7 @@ class ExampleSmokeTests(unittest.TestCase):
         )
         cls.results = {}
 
-        # Fetch the actual Hub package before the network guard is installed.
+        # Fetch the real Hub and Git packages before installing the network guard.
         # A separate native cache keeps the blocked phase independent of dbt's
         # own download cache; only our package snapshot is carried forward.
         warm_environment = os.environ.copy()
@@ -63,16 +65,21 @@ class ExampleSmokeTests(unittest.TestCase):
             [
                 sys.executable, "-m", "dbt_run_macro",
                 str(PROJECT_ROOT / "examples" / "generate_surrogate_key.sql"),
-                "--adapter", "bigquery", "--packages",
-                str(PROJECT_ROOT / "examples" / "packages.json"),
+                "--adapter", "bigquery", "--packages", HUB_PACKAGE,
                 "--dry-run",
             ],
             [
                 sys.executable, "-m", "dbt_run_macro",
                 str(PROJECT_ROOT / "examples" / "combined.sql"),
-                "--adapter", "bigquery", "--packages",
-                str(PROJECT_ROOT / "examples" / "packages.json"),
+                "--adapter", "bigquery", "--packages", HUB_PACKAGE,
                 "--vars", json.dumps({"minimum_quantity": 0}, sort_keys=True, ensure_ascii=True),
+                "--dry-run",
+            ],
+            [
+                sys.executable, "-m", "dbt_run_macro",
+                str(PROJECT_ROOT / "examples" / "sessionize_events.sql"),
+                "--adapter", "bigquery", "--packages", SESSIONIZE_PACKAGE,
+                "--vars", json.dumps({"inactivity_seconds": 300}, sort_keys=True, ensure_ascii=True),
                 "--dry-run",
             ],
         ]
@@ -83,11 +90,11 @@ class ExampleSmokeTests(unittest.TestCase):
             )
             if warm.returncode or warm.stdout or "dbt_project.yml" not in warm.stderr:
                 raise RuntimeError(
-                    f"Could not warm the real Hub dependency cache with --dry-run\n"
+                    f"Could not warm the real dependency cache with --dry-run\n"
                     f"exit status: {warm.returncode}\nstdout:\n{warm.stdout}\nstderr:\n{warm.stderr}"
                 )
         if not list((cls.root / "cache" / "index").glob("*.json")):
-            raise RuntimeError("The Hub dry run did not create a reusable dependency snapshot")
+            raise RuntimeError("The dry runs did not create reusable dependency snapshots")
         if (cls.root / "native-cache").exists():
             raise RuntimeError("The example renderings must start with a fresh native dbt cache")
 
@@ -165,6 +172,28 @@ class ExampleSmokeTests(unittest.TestCase):
         self.assertNotIn("{{", sql)
         self.assertNotIn("var(", sql)
 
+    def assert_sessionize_events(self, sql):
+        compact = normalized_sql(sql)
+        self.assertRegex(compact, r"(?i)^WITH events AS\s*\(")
+        for event, time in (
+            ("a", "10:00"), ("b", "10:03"), ("c", "10:08"), ("d", "10:14"), ("e", "10:16"),
+        ):
+            self.assertIn(f"'{event}'", sql)
+            self.assertIn(f"2026-01-01 {time}:00+00", sql)
+        self.assertRegex(compact, r"(?i)\), sessionized AS\s*\(\s*WITH __dep_source AS")
+        self.assertRegex(compact, r"(?i)FROM events AS src")
+        self.assertRegex(compact, r"(?i)LAG\(__dep_event_ts\) OVER")
+        self.assertRegex(compact, r"(?i)TIMESTAMP_ADD\(__dep_previous_event_ts, INTERVAL 300 SECOND\)")
+        self.assertIn("TO_HEX(SHA256(TO_JSON_STRING(STRUCT(", sql)
+        for column in (
+            "session_id", "session_start_ts", "session_end_ts", "session_event_count",
+            "session_event_seq_num_asc", "session_event_seq_num_desc",
+        ):
+            self.assertIn(f"`{column}`", sql)
+        self.assertRegex(compact, r"(?i)FROM sessionized ORDER BY user_id, event_at, event_id\s*$")
+        self.assertNotIn("{{", sql)
+        self.assertNotIn("var(", sql)
+
     def test_python_surrogate_key(self):
         self.assert_surrogate_key(self.render("generate_surrogate_key", "py"))
 
@@ -174,13 +203,14 @@ class ExampleSmokeTests(unittest.TestCase):
     def test_python_combined(self):
         self.assert_combined(self.render("combined", "py"))
 
+    def test_python_sessionize_events(self):
+        self.assert_sessionize_events(self.render("sessionize_events", "py"))
+
     def test_commit_pinned_public_git_source_without_hub_download(self):
-        packages = self.root / "git.packages.json"
-        packages.write_text(json.dumps([GIT_SOURCE]), encoding="utf-8")
         command = [
             sys.executable, "-m", "dbt_run_macro",
             str(PROJECT_ROOT / "examples" / "generate_surrogate_key.sql"),
-            "--adapter", "bigquery", "--packages", str(packages),
+            "--adapter", "bigquery", "--packages", json.dumps(GIT_SOURCE),
             "--vars", '{"surrogate_key_treat_nulls_as_empty_strings": true}',
         ]
         warm = subprocess.run(
@@ -219,3 +249,9 @@ class ExampleSmokeTests(unittest.TestCase):
         sql = self.render("combined", "sh")
         self.assert_combined(sql)
         self.assertEqual(normalized_sql(sql), normalized_sql(self.render("combined", "py")))
+
+    @unittest.skipUnless(SHELL, "POSIX sh is unavailable")
+    def test_shell_sessionize_events_matches_python(self):
+        sql = self.render("sessionize_events", "sh")
+        self.assert_sessionize_events(sql)
+        self.assertEqual(normalized_sql(sql), normalized_sql(self.render("sessionize_events", "py")))

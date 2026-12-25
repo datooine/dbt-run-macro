@@ -6,17 +6,20 @@ v2 distribution (`>=2.0.20,<2.1`) includes BigQuery support.
 rather than mixing `dbt`, `dbt-core`, or `dbt-oss` distributions.
 
 ```text
-dbt-run-macro model.sql --adapter bigquery --packages packages.json
+dbt-run-macro model.sql --adapter bigquery [--packages PACKAGE [PACKAGE ...]]
               [--vars 'YAML mapping'] [--dry-run] [--no-cache] [--keep-project]
 ```
 
-The template is a file path. `packages.json` is a JSON dependency array:
+The template is a file path. Package references are inline arguments:
 
-```json
-[
-  "dbt-labs/dbt_utils@1.4.1"
-]
+```sh
+dbt-run-macro model.sql --adapter bigquery \
+  --packages dbt-labs/dbt_utils@1.4.1 \
+             git+https://github.com/datooine/dbt-event-patterns.git@0.1.0
 ```
+
+`--packages` accepts one or more entries and can be repeated. Omit it for a
+plain SQL/Jinja template. No package-list file is needed.
 
 Call macros by their native namespace in SQL, such as
 `dbt_utils.generate_surrogate_key(['id'])`. Package sources are deduplicated
@@ -52,24 +55,22 @@ there is no warehouse execution command.
 
 ## Package sources
 
-A package entry is Hub shorthand or a native dependency object:
+A package entry is Hub shorthand, `git+URL@revision`, or a native dependency
+object. The SDK takes a list of strings/dictionaries; quote a native JSON
+object as a single CLI argument:
 
-```json
-[
-  {
-    "git": "https://github.com/owner/repo.git",
-    "revision": "v1.0.0",
-    "subdirectory": "dbt"
-  }
-]
+```sh
+dbt-run-macro model.sql --adapter bigquery \
+  --packages '{"git":"https://github.com/owner/repo.git","revision":"v1.0.0","subdirectory":"dbt"}'
 ```
 
 Hub shorthand never infers a GitHub repository. Git requires an explicit
-revision; prefer a full commit SHA. Local entries use
+revision; use a tag or full commit SHA. Local entries use
 `{"local":"/path/to/package"}`. Native calls use the installed project's
 `dbt_project.yml` namespace, which can differ from its repository name. Private
 SSH URLs require external authentication. Selected and transitive packages must
 support dbt v2; a Git revision does not receive Hub-specific compatibility patches.
+Shortened commit hashes are not expanded.
 
 `--dry-run` resolves dependencies and prints generated files without compiling;
 it may download packages and does not verify macro existence. `--keep-project`

@@ -16,7 +16,7 @@ can call several macros or repeat calls with different arguments. List each
 package source in `packages`; repeated sources are deduplicated and resolved
 together with their transitive dependencies.
 
-- Read [CLI and Python](references/cli.md) for the API, dependency JSON file,
+- Read [CLI and Python](references/cli.md) for the API, inline package arguments,
   native `--vars` mapping, output contracts, and troubleshooting controls.
 - Read [Templates](references/templates.md) for native calls, SQL composition,
   variables, defaults, and package-internal variable behavior.
@@ -24,10 +24,11 @@ together with their transitive dependencies.
   queries or calling a macro that expects a native Relation object.
 
 Python `render(template, packages, adapter, vars=...)` accepts template source
-text. The CLI takes a template file, `--adapter`, and `--packages` pointing to a
-JSON dependency array. Optional `--vars` is an inline YAML mapping, including
-JSON, using dbt's native syntax. Supplied SQL is passed to dbt unchanged; there
-is no Python/Jinja rendering pass.
+text. The CLI takes a template file, `--adapter`, and optional inline `--packages`
+arguments. Entries accept Hub shorthand, `git+URL@revision`, or a native JSON
+dependency object quoted as one argument. Optional `--vars` is an inline YAML
+mapping, including JSON, using dbt's native syntax. Supplied SQL is passed to
+dbt unchanged; there is no Python/Jinja rendering pass.
 
 Write ordinary SQL CTEs and subqueries explicitly. Pass a CTE name as a string
 to macros accepting relation-like identifiers. Construct `api.Relation.create`
@@ -42,16 +43,25 @@ identity because package declarations can use them. Warm the same variable
 representation before relying on an offline snapshot.
 
 Use v2-compatible packages and transitive dependencies. Hub shorthand means
-Hub; non-Hub repositories use a native Git object with `git`, `revision`, and
-optional `subdirectory`. Native calls use the installed project's actual
-namespace. Private SSH repositories need external Git/SSH authentication.
+Hub; non-Hub repositories use `git+URL@revision` or a native Git object with
+`git`, `revision`, and optional `subdirectory`. Use an explicit Git tag or full
+commit SHA; shortened hashes are not expanded. Native calls use the installed
+project's actual namespace. Private SSH repositories need external Git/SSH
+authentication.
+
+For example, `git+https://github.com/datooine/dbt-event-patterns.git@0.1.0`
+supplies `dbt_event_patterns.sessionize_events(...)`. Pass an ordinary CTE name
+as its `relation` and keep optional warehouse-backed collision validation off.
+The [runnable examples](../../examples/README.md) include SDK and shell forms.
 
 Prefer macros that generate SQL from supplied arguments. `run_query`, catalog
 introspection, warehouse-dependent methods, and operational side effects are
 unsupported. A conservative check of the template and reachable macro bodies
-rejects known catalog methods and dynamic adapter lookup, including inactive
-branches and object method calls through helpers. Unrelated macros elsewhere
-in a package do not prevent rendering. Inspect dbt's diagnostic before
+rejects known catalog methods and dynamic adapter lookup, including object
+method calls through helpers. A catalog branch proven inactive from literal
+arguments or simple static predicates can pass. Conditions requiring native
+`var()` evaluation remain unknown and are checked conservatively. Unrelated
+macros elsewhere in a package do not prevent rendering. Inspect dbt's diagnostic before
 attributing an ambiguous failure to warehouse access.
 
 Return or save generated SQL as requested. Successful stdout contains SQL;

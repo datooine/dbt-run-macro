@@ -312,6 +312,42 @@ class CacheTests(unittest.TestCase):
 
 
 class PackageDeclarationTests(unittest.TestCase):
+    def test_explicit_git_shorthand_preserves_native_urls_and_revisions(self):
+        references = (
+            ("https://github.com/owner/project.git", "v1.2.3"),
+            ("ssh://git@github.com/owner/project.git", "release/v1.2.3"),
+            ("file:///absolute/repository", "1a2b3c4d5e6f7890123456789012345678901234ab"),
+            ("file:///absolute/repository", "fixture-tag"),
+            ("https://github.com/owner/project.git", "123abcd"),
+        )
+        for repository, revision in references:
+            with self.subTest(repository=repository, revision=revision):
+                self.assertEqual(parse_package(f"git+{repository}@{revision}"), {
+                    "git": repository, "revision": revision,
+                })
+
+    def test_git_shorthand_requires_an_explicit_supported_url_and_revision(self):
+        for reference in (
+            "git+https://github.com/owner/project.git",
+            "git+https://github.com/owner/project.git@",
+            "git+https://user@github.com/owner/project.git",
+            "git+ssh://git@github.com/owner/project.git",
+            "git+ssh://git@github.com/owner/project.git@",
+            "git+file:///absolute/repository",
+            "git+file://@v1", "git+https:///repository@v1",
+            "git+ftp://example.test/repository@v1", "git+owner/repository@v1",
+            "https://github.com/owner/project.git@v1",
+        ):
+            with self.subTest(reference=reference), self.assertRaises(ValueError):
+                parse_package(reference)
+
+    def test_cli_style_json_objects_remain_native_dependency_declarations(self):
+        declaration = {
+            "git": "ssh://git@example.test/repository.git", "revision": "v1",
+            "subdirectory": "dbt/package",
+        }
+        self.assertEqual(parse_package(json.dumps(declaration)), declaration)
+
     def test_dictionary_normalization_does_not_mutate_caller_values(self):
         original = {"package": " owner/package ", "version": [" >=1.0 ", "<2.0"]}
         normalized = parse_package(original)

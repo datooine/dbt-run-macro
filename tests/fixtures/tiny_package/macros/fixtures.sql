@@ -101,3 +101,24 @@ SELECT '{{ label }}' AS label, {{ caller() | trim }} AS value
 {% macro configured_values() %}
 {{ return(tojson({'flag': var('fixture_flag', false), 'value': var('fixture_value', 'package-default')})) }}
 {% endmacro %}
+
+{% macro optional_catalog(relation) %}
+{% if var('fixture_check_catalog', false) and relation is not string %}
+{% set columns = adapter.get_columns_in_relation(relation) %}
+{% endif %}
+SELECT COUNT(*) AS n FROM {{ relation }}
+{% endmacro %}
+
+{% macro optional_catalog_helper(relation) %}
+{{ return(fixture_macros.optional_catalog(relation)) }}
+{% endmacro %}
+
+{% macro optional_catalog_dispatched(relation) %}
+{{ return(adapter.dispatch('optional_catalog_impl', 'fixture_macros')(relation)) }}
+{% endmacro %}
+{% macro default__optional_catalog_impl(relation) %}
+{{ return(fixture_macros.optional_catalog(relation)) }}
+{% endmacro %}
+{% macro bigquery__optional_catalog_impl(relation) %}
+{{ return(fixture_macros.optional_catalog(relation)) }}
+{% endmacro %}

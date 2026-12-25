@@ -23,7 +23,7 @@ class IntegrationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory(prefix="dbt-run-macro-tests-")
         cls.root = Path(cls.temporary.name).resolve()
-        cls.git_source = git_package(cls.root)
+        cls.git_source = git_package(cls.root, tag="fixture-v1")
         cls.git_subdirectory = git_package(cls.root, subdirectory="dbt", checkout_name="git-subdirectory")
         cls.environment = patch.dict(os.environ, offline_environment(cls.root))
         cls.environment.start()
@@ -51,13 +51,11 @@ class IntegrationTests(unittest.TestCase):
         self.cli_number = number
         stem = f"{self._testMethodName}-{number}"
         model = self.root / (filename or f"{stem}.sql")
-        declarations = self.root / f"{stem}-packages.json"
         model.write_bytes(template.encode("utf-8"))
-        declarations.write_text(json.dumps([LOCAL_SOURCE] if packages is None else packages), encoding="utf-8")
-        command = [
-            sys.executable, "-m", "dbt_run_macro", str(model),
-            "--adapter", "bigquery", "--packages", str(declarations),
-        ]
+        command = [sys.executable, "-m", "dbt_run_macro", str(model), "--adapter", "bigquery"]
+        entries = [LOCAL_SOURCE] if packages is None else packages
+        if entries:
+            command.extend(["--packages", *(json.dumps(entry) if isinstance(entry, dict) else entry for entry in entries)])
         if raw_vars is not None:
             command.extend(["--vars", raw_vars])
         elif vars is not None:
@@ -239,13 +237,42 @@ class IntegrationTests(unittest.TestCase):
             failed = self.cli(template)
             self.assertEqual(failed.returncode, 1, failed.stderr)
             self.assertEqual(failed.stdout, "")
-        for packages in ({}, [{}]):
+        for packages in ([{}], ["[]"]):
             failed = self.cli("SELECT 1", packages)
             self.assertEqual(failed.returncode, 2, failed.stderr)
             self.assertEqual(failed.stdout, "")
         failed = self.cli("{% if %}")
         self.assertEqual(failed.returncode, 2, failed.stderr)
         self.assertEqual(failed.stdout, "")
+
+    def test_cli_packages_can_be_omitted_for_plain_sql(self):
+        result = self.cli("SELECT {{ var('amount', 7) }} AS n", [])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "SELECT 7 AS n")
+
+    def test_cli_inline_packages_mix_native_json_and_tagged_git_sources(self):
+        result = self.cli(
+            "{{ other_macros.no_args() | trim }} UNION ALL {{ fixture_macros.no_args() | trim }}",
+            [SECOND_SOURCE, f"git+{self.git_source['git']}@fixture-v1"],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "SELECT 7 AS other_answer UNION ALL SELECT 42 AS answer")
+
+    def test_cli_repeated_package_flags_extend_and_deduplicate_entries(self):
+        result = self.cli(
+            "{{ fixture_macros.no_args() | trim }} UNION ALL {{ other_macros.no_args() | trim }}",
+            [LOCAL_SOURCE], options=("--packages", json.dumps(SECOND_SOURCE), json.dumps(LOCAL_SOURCE)),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "SELECT 42 AS answer UNION ALL SELECT 7 AS other_answer")
+
+    def test_cli_package_json_files_are_not_implicitly_read(self):
+        manifest = self.root / "packages.json"
+        manifest.write_text(json.dumps([LOCAL_SOURCE]), encoding="utf-8")
+        result = self.cli(packages=[], options=("--packages", str(manifest)))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("package", result.stderr.lower())
 
     def test_cli_native_yaml_and_json_vars_reach_package_macros(self):
         for variables in (
@@ -280,11 +307,9 @@ class IntegrationTests(unittest.TestCase):
             "empty": None, "123": "numeric-key", "true": "bool-key",
         })
 
-    def test_cli_invalid_vars_and_package_files_are_validation_errors(self):
-        malformed = self.root / "malformed-packages.json"
-        malformed.write_text("{", encoding="utf-8")
+    def test_cli_invalid_vars_and_inline_package_entries_are_validation_errors(self):
         for options in (
-            ("--packages", str(malformed)), ("--packages", str(self.root / "missing.json")),
+            ("--packages", "{"), ("--packages", "[]"), ("--packages",),
             ("--vars", "{"), ("--vars", "[]"), ("--vars", "null"), ("--vars", "scalar"),
         ):
             with self.subTest(options=options):
@@ -352,6 +377,37 @@ class IntegrationTests(unittest.TestCase):
                             [LOCAL_SOURCE], "bigquery",
                         )
                 self.assertEqual(output.getvalue(), "")
+
+    def test_optional_catalog_guard_accepts_literal_ctes_with_default_or_enabled_flag(self):
+        template = "WITH events AS (SELECT 1 AS event_id) {{ fixture_macros.optional_catalog('events') }}"
+        for variables in (None, {"fixture_check_catalog": True}):
+            with self.subTest(vars=variables):
+                sql, _ = self.render(template, vars=variables)
+                self.assertIn("WITH events AS (SELECT 1 AS event_id)", sql)
+                self.assertRegex(sql, r"SELECT COUNT\(\*\) AS n FROM events\s*$")
+
+    def test_optional_catalog_literal_cte_propagates_through_helpers_and_dispatch(self):
+        for macro in ("optional_catalog_helper", "optional_catalog_dispatched"):
+            with self.subTest(macro=macro):
+                sql, _ = self.render(
+                    "WITH events AS (SELECT 1 AS event_id) {{ fixture_macros." + macro + "('events') }}",
+                    vars={"fixture_check_catalog": True},
+                )
+                self.assertRegex(sql, r"SELECT COUNT\(\*\) AS n FROM events\s*$")
+
+    def test_optional_catalog_enabled_for_a_native_relation_is_unsupported_without_sql(self):
+        template = "{{ fixture_macros.optional_catalog(api.Relation.create(database='p', schema='s', identifier='t')) }}"
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError, "optional_catalog uses adapter.get_columns_in_relation"):
+                render_template(template, [LOCAL_SOURCE], "bigquery", vars={"fixture_check_catalog": True})
+        self.assertEqual(output.getvalue(), "")
+
+    def test_optional_catalog_unknown_argument_is_conservatively_unsupported(self):
+        template = "WITH events AS (SELECT 1) {{ fixture_macros.optional_catalog(var('relation')) }}"
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError, "optional_catalog uses adapter.get_columns_in_relation"):
+                render_template(template, [LOCAL_SOURCE], "bigquery", vars={"relation": "events", "fixture_check_catalog": False})
+        self.assertEqual(output.getvalue(), "")
 
     def test_catalog_access_in_the_template_fails(self):
         template = (

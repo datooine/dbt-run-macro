@@ -22,7 +22,7 @@ def render(
     """Compile a SQL/Jinja model with package dependencies and native dbt vars.
 
     ``template`` is source text, not a file path. ``packages`` accepts versioned
-    Hub references or standard dbt dependency entries. Templates call package
+    Hub/Git references or standard dbt dependency entries. Templates call package
     macros directly by their dbt namespaces. ``vars`` is a JSON-compatible dict
     passed through dbt's --vars option and accessed with the native var() function.
     Invalid inputs raise ValueError; dependency/compilation failures raise RuntimeError.

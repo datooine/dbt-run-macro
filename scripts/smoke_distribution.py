@@ -54,12 +54,10 @@ def smoke_installed():
             encoding="utf-8",
         )
         sources = [{"local": str(fixture)}]
-        packages = Path(temporary) / "packages.json"
-        packages.write_text(json.dumps(sources), encoding="utf-8")
         result = subprocess.run(
             [
                 str(console), str(template), "--adapter", "bigquery",
-                "--packages", str(packages), "--vars", '{"enabled":true}',
+                "--packages", json.dumps(sources[0]), "--vars", '{"enabled":true}',
             ],
             cwd=temporary, env=env, capture_output=True, text=True, check=False,
         )
@@ -74,13 +72,15 @@ def smoke_installed():
 
 
 def check_source_examples(artifact: Path):
-    expected = {"examples/README.md", "examples/packages.json"}
-    for name in ("generate_surrogate_key", "deduplicate", "combined"):
+    expected = {"examples/README.md"}
+    for name in ("generate_surrogate_key", "deduplicate", "combined", "sessionize_events"):
         expected.update(f"examples/{name}.{suffix}" for suffix in ("py", "sh", "sql"))
     with tarfile.open(artifact, "r:gz") as archive:
         paths = {member.name.split("/", 1)[-1] for member in archive.getmembers() if member.isfile()}
     if missing := expected - paths:
         raise RuntimeError(f"Source distribution omits runnable example files: {sorted(missing)}")
+    if obsolete := {path for path in paths if path.startswith("examples/") and path.endswith(".json")}:
+        raise RuntimeError(f"Source distribution includes obsolete example JSON inputs: {sorted(obsolete)}")
 
 
 def smoke_distributions(directory: Path, constraints: Path | None, environment_root: Path | None):

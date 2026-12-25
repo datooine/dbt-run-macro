@@ -16,7 +16,10 @@ from dbt_run_macro.adapters import runtime_versions
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", help="Standard dependency reference; defaults to a temporary Git fixture")
+    parser.add_argument(
+        "--package",
+        help="Hub reference, git+URL@revision, or native JSON object; defaults to a temporary Git fixture",
+    )
     parser.add_argument(
         "--macro", default="fixture_macros.no_args",
         help="Package-qualified no-argument macro; defaults to fixture_macros.no_args",

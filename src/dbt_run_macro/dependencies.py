@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 from filelock import FileLock
@@ -33,16 +34,35 @@ def parse_package(value: str | dict) -> dict:
                 entry = json.loads(value)
             except ValueError as exc:
                 raise ValueError(f"Invalid package dependency JSON: {exc}") from exc
+        elif value.startswith("git+"):
+            repository, separator, revision = value[4:].rpartition("@")
+            try:
+                location = urlsplit(repository)
+                valid_url = (
+                    location.scheme in {"https", "ssh", "file"}
+                    # A URL's username separator alone does not supply a revision.
+                    and bool(location.path)
+                    and (location.scheme == "file" or bool(location.hostname))
+                )
+            except ValueError:
+                valid_url = False
+            if not separator or not revision.strip() or not valid_url:
+                raise ValueError(
+                    "Use git+https://host/owner/repository.git@revision "
+                    "(git+ssh and git+file URLs are also supported)"
+                )
+            entry = {"git": repository, "revision": revision}
         else:
             name, separator, revision = value.rpartition("@")
             if not separator or not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+", name):
                 raise ValueError(
-                    "Use owner/package@version for dbt Hub, or a dbt dependency object "
+                    "Use owner/package@version for dbt Hub, git+https://host/repository.git@revision, "
+                    "or a dbt dependency object "
                     'such as {"git":"https://github.com/owner/repo.git","revision":"v1.0.0"}'
                 )
             entry = {"package": name, "version": revision}
     else:
-        raise ValueError("package must be a versioned Hub reference or a dbt dependency object")
+        raise ValueError("package must be a versioned Hub/Git reference or a dbt dependency object")
     if not isinstance(entry, dict) or any(not isinstance(key, str) for key in entry):
         raise ValueError("A dependency must be an object with string keys")
     sources = [key for key in SOURCES if key in entry]
